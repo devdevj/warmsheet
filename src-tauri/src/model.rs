@@ -686,6 +686,8 @@ impl WsheetProject {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WarmscanSessionPayload {
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub roll_title: Option<String>,
     pub shot_date: Option<String>,
     #[serde(default)]

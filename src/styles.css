@@ -4525,6 +4525,110 @@ select {
   line-height: 1.2;
 }
 
+/* ============================================================================
+   OFFLINE USER MANUAL MODAL
+   ============================================================================ */
+
+.manual-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9980;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(11, 10, 13, 0.84);
+  backdrop-filter: blur(2px);
+  padding: 18px;
+}
+
+.manual-modal-window {
+  width: min(92vw, 1120px);
+  height: 88vh;
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas);
+  border: 1px solid var(--hairline-strong);
+  overflow: hidden;
+}
+
+.manual-modal-header {
+  height: 38px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 12px 0 14px;
+  background: var(--bg-topbar);
+  border-bottom: 1px solid var(--hairline);
+}
+
+.manual-modal-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  color: var(--text-primary);
+  text-transform: uppercase;
+}
+
+.manual-modal-icon {
+  color: var(--accent-amber);
+  flex-shrink: 0;
+}
+
+.manual-modal-tag {
+  padding: 2px 6px;
+  background: var(--bg-field);
+  border: 1px solid var(--hairline);
+  font-size: 9px;
+  font-weight: 500;
+  letter-spacing: 0.12em;
+  color: var(--text-muted);
+}
+
+.manual-modal-close-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+}
+
+.manual-modal-kbd {
+  padding: 1px 4px;
+  background: var(--bg-field);
+  border: 1px solid var(--hairline-strong);
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+  line-height: 1.2;
+}
+
+.manual-modal-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  background: var(--bg-canvas);
+}
+
+.manual-modal-iframe {
+  width: 100%;
+  height: 100%;
+  border: none;
+  background: var(--bg-canvas);
+}
+
+
 
 
 

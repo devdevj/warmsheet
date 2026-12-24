@@ -352,6 +352,15 @@ export async function subscribeOpenAbout(
   });
 }
 
+export async function subscribeOpenManual(
+  onOpen: () => void,
+): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) return null;
+  return listen("warmsheet://open-manual", () => {
+    onOpen();
+  });
+}
+
 export async function subscribeFileDrop(
   onHover: (hovering: boolean) => void,
   onDropPaths: (paths: string[]) => void,

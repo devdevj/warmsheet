@@ -271,6 +271,66 @@ pub fn import_disk_frame(
     })
 }
 
+/// Decodes a live-ingested file with up to 5 attempts (200ms apart) to avoid read/write race
+/// conditions when Warmscan has just created or is still flushing the image file to disk.
+fn decode_live_file_with_retry(path: &Path) -> Result<(RgbImage, u32, u32), String> {
+    const MAX_ATTEMPTS: usize = 5;
+    const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+    let mut last_err = String::new();
+    let mut prev_len: Option<u64> = None;
+
+    for attempt in 0..MAX_ATTEMPTS {
+        let meta_len = fs::metadata(path).ok().map(|m| m.len());
+        match meta_len {
+            None => {
+                last_err = format!("Live file not yet available: {}", path.display());
+                prev_len = None;
+            }
+            Some(0) => {
+                last_err = format!("Live file is empty (still writing): {}", path.display());
+                prev_len = Some(0);
+            }
+            Some(len_before) => {
+                let still_growing = prev_len.map(|p| p != len_before).unwrap_or(false);
+                prev_len = Some(len_before);
+
+                if still_growing && attempt + 1 < MAX_ATTEMPTS {
+                    last_err = format!(
+                        "Live file size still stabilizing ({len_before} bytes): {}",
+                        path.display()
+                    );
+                } else {
+                    match decode_image_to_rgb8(path) {
+                        Ok(decoded) => {
+                            let len_after = fs::metadata(path).ok().map(|m| m.len());
+                            if len_after == Some(len_before) || attempt + 1 == MAX_ATTEMPTS {
+                                return Ok(decoded);
+                            }
+                            prev_len = len_after;
+                            last_err = format!(
+                                "Live file size changed during decode: {}",
+                                path.display()
+                            );
+                        }
+                        Err(err) => {
+                            last_err = err;
+                        }
+                    }
+                }
+            }
+        }
+
+        if attempt + 1 < MAX_ATTEMPTS {
+            std::thread::sleep(RETRY_INTERVAL);
+        }
+    }
+
+    Err(format!(
+        "Failed decoding live frame after {MAX_ATTEMPTS} attempts: {last_err}"
+    ))
+}
+
 /// Ingests a live-streamed cut from Warmscan (file_path or base64 JPEG), storing a 2000px JPEG directly in `<project>_assets/live/`.
 pub fn ingest_live_frame(
     file_path: Option<&str>,
@@ -283,7 +343,7 @@ pub fn ingest_live_frame(
 ) -> Result<FrameItem, String> {
     let (rgb, width, height, inferred_name, orig_abs) = if let Some(fp) = file_path {
         let p = PathBuf::from(fp);
-        let (rgb, w, h) = decode_image_to_rgb8(&p)?;
+        let (rgb, w, h) = decode_live_file_with_retry(&p)?;
         let name = filename
             .map(|s| s.to_string())
             .or_else(|| p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()))
@@ -878,5 +938,42 @@ mod tests {
 
         let bytes_err = decode_bytes_to_rgb8(b"NOT IMAGE BYTES").unwrap_err();
         assert!(!bytes_err.is_empty());
+    }
+
+    #[test]
+    fn ingest_live_frame_retries_until_file_finishes_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target_path = tmp.path().join("delayed_scan_01.jpg");
+        let cache_dir = tmp.path().join("cache");
+
+        // Start with an empty/partial file simulating an in-progress writer
+        fs::write(&target_path, b"").unwrap();
+
+        let writer_path = target_path.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            // Write truncated garbage first to mimic mid-flush state
+            let _ = fs::write(&writer_path, b"\xFF\xD8\xFF\xE0PARTIAL");
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            // Finish writing valid image
+            create_sample_image(&writer_path, 320, 200, 180, 110, 70);
+        });
+
+        let frame = ingest_live_frame(
+            Some(target_path.to_str().unwrap()),
+            None,
+            None,
+            None,
+            None,
+            &cache_dir,
+            0,
+        )
+        .expect("ingest_live_frame should succeed once file finishes writing");
+
+        writer.join().unwrap();
+
+        assert_eq!(frame.original_filename, "delayed_scan_01.jpg");
+        assert!(frame.is_live_ingested);
+        assert!(Path::new(frame.cached_source_path.as_deref().unwrap()).is_file());
     }
 }

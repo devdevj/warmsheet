@@ -125,6 +125,7 @@ fn build_app_menu<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> tauri::Result<tauri::menu::Menu<R>> {
     let about_item = MenuItemBuilder::with_id("about_warmsheet", "About WarmSheet").build(app)?;
+    let manual_item = MenuItemBuilder::with_id("open_manual", "WarmSheet Manual").build(app)?;
 
     #[cfg(target_os = "macos")]
     let app_menu = SubmenuBuilder::new(app, "WarmSheet")
@@ -156,15 +157,23 @@ fn build_app_menu<R: tauri::Runtime>(
         .build()?;
 
     #[cfg(target_os = "macos")]
-    let menu = MenuBuilder::new(app)
-        .item(&app_menu)
-        .item(&edit_menu)
-        .item(&window_menu)
-        .build()?;
+    let menu = {
+        let help_menu = SubmenuBuilder::new(app, "Help")
+            .item(&manual_item)
+            .build()?;
+        MenuBuilder::new(app)
+            .item(&app_menu)
+            .item(&edit_menu)
+            .item(&window_menu)
+            .item(&help_menu)
+            .build()?
+    };
 
     #[cfg(not(target_os = "macos"))]
     let menu = {
         let help_menu = SubmenuBuilder::new(app, "Help")
+            .item(&manual_item)
+            .item(&PredefinedMenuItem::separator(app)?)
             .item(&about_item)
             .build()?;
         MenuBuilder::new(app)
@@ -224,13 +233,24 @@ pub fn run() {
     builder
         .menu(build_app_menu)
         .on_menu_event(|app, event| {
-            if event.id().as_ref() == "about_warmsheet" {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.unminimize();
-                    let _ = win.show();
-                    let _ = win.set_focus();
+            match event.id().as_ref() {
+                "about_warmsheet" => {
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.unminimize();
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                    let _ = app.emit("warmsheet://open-about", ());
                 }
-                let _ = app.emit("warmsheet://open-about", ());
+                "open_manual" => {
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.unminimize();
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                    let _ = app.emit("warmsheet://open-manual", ());
+                }
+                _ => {}
             }
         })
         .plugin(tauri_plugin_dialog::init())

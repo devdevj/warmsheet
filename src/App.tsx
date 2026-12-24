@@ -40,6 +40,7 @@ import {
   subscribeFileDrop,
   subscribeImportProgress,
   subscribeOpenAbout,
+  subscribeOpenManual,
   subscribeWarmscanEvents,
   updateProject,
   type ImportProgressEvent,
@@ -55,6 +56,7 @@ import {
   type LoupeCursorState,
   type LoupeMagnification,
 } from "./components/LoupeOverlay";
+import { ManualModal } from "./components/ManualModal";
 import { SplashScreen, type SplashPhase } from "./components/SplashScreen";
 import { TopBar, type AppMode } from "./components/TopBar";
 import {
@@ -306,6 +308,7 @@ export function App() {
   const [splashBusy, setSplashBusy] = useState(false);
   const [splashError, setSplashError] = useState<string | null>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [manualOpen, setManualOpen] = useState(false);
   const splashMountTimeRef = useRef<number>(
     typeof performance !== "undefined" ? performance.now() : Date.now(),
   );
@@ -600,6 +603,7 @@ export function App() {
     let unlistenOpenAbout: (() => void) | null = null;
     void subscribeOpenAbout(() => {
       if (!splashVisibleRef.current) {
+        setManualOpen(false);
         setAboutOpen(true);
         void getReceiverStatus()
           .then((s) => {
@@ -609,6 +613,16 @@ export function App() {
       }
     }).then((fn) => {
       unlistenOpenAbout = fn;
+    });
+
+    let unlistenOpenManual: (() => void) | null = null;
+    void subscribeOpenManual(() => {
+      if (!splashVisibleRef.current) {
+        setAboutOpen(false);
+        setManualOpen(true);
+      }
+    }).then((fn) => {
+      unlistenOpenManual = fn;
     });
 
     let unlistenImportProgress: (() => void) | null = null;
@@ -684,6 +698,7 @@ export function App() {
       unlistenExportProgress?.();
       unlistenCatalogSwitched?.();
       unlistenOpenAbout?.();
+      unlistenOpenManual?.();
       unlistenImportProgress?.();
       unlistenDrop?.();
     };
@@ -1352,6 +1367,12 @@ export function App() {
         return;
       }
 
+      if (manualOpen && e.key === "Escape") {
+        e.preventDefault();
+        setManualOpen(false);
+        return;
+      }
+
       if (aboutOpen && e.key === "Escape") {
         e.preventDefault();
         setAboutOpen(false);
@@ -1359,7 +1380,26 @@ export function App() {
       }
 
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) {
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (
+        !splashVisibleRef.current &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        (e.key === "F1" || e.key === "?")
+      ) {
+        e.preventDefault();
+        setAboutOpen(false);
+        setManualOpen((prev) => !prev);
         return;
       }
       const key = e.key.toLowerCase();
@@ -1441,6 +1481,10 @@ export function App() {
         e.preventDefault();
         toggleToolMode("note");
       } else if (e.key === "Escape") {
+        if (manualOpen) {
+          setManualOpen(false);
+          return;
+        }
         if (aboutOpen) {
           setAboutOpen(false);
           return;
@@ -1484,6 +1528,7 @@ export function App() {
     handleSaveProject,
     loupeActive,
     loupeShortcut,
+    manualOpen,
     pendingNote,
     recordingLoupeKey,
     saving,
@@ -2645,6 +2690,8 @@ export function App() {
       )}
 
       {toast && <div className="studio-toast">{toast}</div>}
+
+      <ManualModal open={manualOpen} onClose={() => setManualOpen(false)} />
 
       <SplashScreen
         visible={splashVisible || aboutOpen}
