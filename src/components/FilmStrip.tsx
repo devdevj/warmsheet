@@ -119,6 +119,19 @@ function estimateTextWidthMm(text: string, fontSize: number, spacingRatio: numbe
   return text.length * charW + extra;
 }
 
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.trim().replace(/^#/, "");
+  if (clean.length === 6) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+      return `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+    }
+  }
+  return hex;
+}
+
 /**
  * Deterministic hand-drawn organic grease-pencil vertical split polyline matching exporter.rs 1:1.
  */
@@ -768,7 +781,15 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
   const rebateLetterSpacing = rebateTypography.letterSpacing;
   const frameIndexFontWeight = preset.bold_frame_indices ? 800 : rebateFontWeight;
 
-  const glowFilterId = `ws-rebate-glow-${rowIndex}`;
+  // Use CSS drop-shadow instead of an SVG <filter><feGaussianBlur> because macOS WKWebView
+  // drops bottom-edge <rect>/<line>/<polygon>/<text> inside objectBoundingBox/userSpace SVG filters.
+  const rebateGlowCss = useMemo(() => {
+    if (palette.glowStrength <= 0.05) return undefined;
+    const blurPx = (palette.glowStrength * (is120 ? 1.85 : 1.45)).toFixed(2);
+    const alpha = Math.min(0.65, palette.glowStrength * 0.78);
+    return `drop-shadow(0 0 ${blurPx}px ${hexToRgba(palette.glowColor, alpha)})`;
+  }, [is120, palette.glowColor, palette.glowStrength]);
+
   const grainFilterId = `ws-strip-grain-${rowIndex}`;
 
   const stripWidthPct = (geom.stripW / Math.max(1, geom.fullStripW)) * 100;
@@ -837,18 +858,6 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
               />
               <feColorMatrix type="saturate" values="0" />
             </filter>
-            {palette.glowStrength > 0.05 && (
-              <filter id={glowFilterId} x="-5%" y="-100%" width="110%" height="300%">
-                <feGaussianBlur
-                  stdDeviation={(palette.glowStrength * (is120 ? 0.34 : 0.3)).toFixed(3)}
-                  result="blur"
-                />
-                <feMerge>
-                  <feMergeNode in="blur" />
-                  <feMergeNode in="SourceGraphic" />
-                </feMerge>
-              </filter>
-            )}
           </defs>
 
           {/* Procedural subtle film base grain */}
@@ -900,11 +909,11 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
             <g
               fill={palette.textColor}
               fillOpacity={palette.textOpacity}
-              filter={palette.glowStrength > 0.05 ? `url(#${glowFilterId})` : undefined}
               style={{
                 fontFamily: rebateFontFamily,
                 fontWeight: rebateFontWeight,
                 letterSpacing: rebateLetterSpacing,
+                filter: rebateGlowCss,
               }}
             >
               {Array.from({ length: rowCols }, (_, col) => {
@@ -1013,11 +1022,11 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
               <g
                 fill={palette.textColor}
                 fillOpacity={palette.textOpacity}
-                filter={palette.glowStrength > 0.05 ? `url(#${glowFilterId})` : undefined}
                 style={{
                   fontFamily: rebateFontFamily,
                   fontWeight: frameIndexFontWeight,
                   letterSpacing: rebateLetterSpacing,
+                  filter: rebateGlowCss,
                 }}
               >
                 {Array.from({ length: rowCols }, (_, col) => {
@@ -1266,11 +1275,11 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
             <g
               fill={palette.textColor}
               fillOpacity={palette.textOpacity}
-              filter={palette.glowStrength > 0.05 ? `url(#${glowFilterId})` : undefined}
               style={{
                 fontFamily: rebateFontFamily,
                 fontWeight: rebateFontWeight,
                 letterSpacing: rebateLetterSpacing,
+                filter: rebateGlowCss,
               }}
             >
               {Array.from({ length: rowCols }, (_, col) => {
@@ -1345,11 +1354,11 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
             <g
               fill={palette.textColor}
               fillOpacity={palette.textOpacity}
-              filter={palette.glowStrength > 0.05 ? `url(#${glowFilterId})` : undefined}
               style={{
                 fontFamily: rebateFontFamily,
                 fontWeight: frameIndexFontWeight,
                 letterSpacing: rebateLetterSpacing,
+                filter: rebateGlowCss,
               }}
             >
               {Array.from({ length: rowCols }, (_, col) => {
