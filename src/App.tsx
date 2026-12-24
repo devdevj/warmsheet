@@ -4,6 +4,7 @@ import { ChevronLeft, ChevronRight, ImagePlus } from "lucide-react";
 import {
   createCatalogPackage,
   deleteCustomFilmPreset,
+  detectRollBurnBleed,
   exportContactSheet,
   getCatalogFacets,
   getCatalogInfo,
@@ -67,7 +68,8 @@ import {
   formatDevelopmentSummary,
   getRollMetadataDefaults,
   normalizeFrameMetaAgainstDefaults,
-  rowColsForLayout,
+  rowAlignRightForLayout,
+  rowRangeForLayout,
   totalRowsForLayout,
   type CatalogFacets,
   type CatalogInfo,
@@ -90,6 +92,7 @@ import {
   type NoteFontFamily,
   type OverrideScope,
   type ReceiverStatus,
+  type RollBurnDetection,
   type SheetLayout,
   type SplitMarker,
   type StartupCatalogStatus,
@@ -138,7 +141,13 @@ function createEmptyProject(): WsheetProject {
     date_entries: {},
     film_stock_id: "kodak-portra-400",
     format: "135",
-    layout: { preset_id: "6x6", cols: 6, rows: 6, target_frame_count: null },
+    layout: {
+      preset_id: "6x6",
+      cols: 6,
+      rows: 6,
+      target_frame_count: null,
+      cut_anchor: "start",
+    },
     camera_lens: "Leica M6 · 35mm f/2 Summicron",
     cameras: ["Leica M6"],
     lenses: ["35mm f/2 Summicron"],
@@ -162,6 +171,11 @@ function createEmptyProject(): WsheetProject {
       show_split_and_cut_marks: true,
       surface: "darkroom",
       strip_render_mode: "contact_print",
+      burn_bleed_mode: "auto",
+      leader_burn_width: null,
+      tail_burn_width: null,
+      burn_feather: 0.09,
+      burn_halation: 0.6,
     },
     project_path: null,
   };
@@ -364,6 +378,12 @@ export function App() {
   const [exportProgress, setExportProgress] = useState<ExportProgressEvent | null>(null);
   const [lastExport, setLastExport] = useState<ExportResult | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
+  const [detectedBurn, setDetectedBurn] = useState<RollBurnDetection>({
+    leader_ratio: 0,
+    tail_ratio: 0,
+  });
+  const latestProjectRef = useRef<WsheetProject>(project);
+  latestProjectRef.current = project;
 
   // Inline note creation state
   const [pendingNote, setPendingNote] = useState<{
@@ -783,6 +803,86 @@ export function App() {
 
   const totalStrips = totalRowsForLayout(project.layout, project.frames.length);
 
+  // Auto-detect optical contact print leader / tail burn width on first & last frame
+  const burnBleedMode = project.options.burn_bleed_mode ?? "auto";
+  const firstFrame = project.frames[0];
+  const lastFrame = project.frames[project.frames.length - 1];
+  const burnDetectKey = useMemo(() => {
+    if (burnBleedMode !== "auto" || project.frames.length === 0) return "";
+    const sig = (f: FrameItem | undefined) =>
+      f
+        ? [
+            f.id,
+            f.cached_preview_path ?? "",
+            f.source_abs_path ?? "",
+            f.crop.zoom,
+            f.crop.dx,
+            f.crop.dy,
+          ].join("|")
+        : "";
+    return `${project.format}::${sig(firstFrame)}::${sig(lastFrame)}`;
+  }, [
+    burnBleedMode,
+    project.format,
+    project.frames.length,
+    firstFrame?.id,
+    firstFrame?.cached_preview_path,
+    firstFrame?.source_abs_path,
+    firstFrame?.crop.zoom,
+    firstFrame?.crop.dx,
+    firstFrame?.crop.dy,
+    lastFrame?.id,
+    lastFrame?.cached_preview_path,
+    lastFrame?.source_abs_path,
+    lastFrame?.crop.zoom,
+    lastFrame?.crop.dx,
+    lastFrame?.crop.dy,
+  ]);
+
+  useEffect(() => {
+    if (project.frames.length === 0) {
+      setDetectedBurn({ leader_ratio: 0, tail_ratio: 0 });
+      return;
+    }
+    if (burnBleedMode !== "auto" || !burnDetectKey) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void detectRollBurnBleed(latestProjectRef.current)
+        .then((res) => {
+          if (!cancelled && res) {
+            setDetectedBurn({
+              leader_ratio: Number.isFinite(res.leader_ratio) ? res.leader_ratio : 0,
+              tail_ratio: Number.isFinite(res.tail_ratio) ? res.tail_ratio : 0,
+            });
+          }
+        })
+        .catch((err) => {
+          console.error("Roll burn bleed detection error:", err);
+        });
+    }, 80);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [burnBleedMode, burnDetectKey, project.frames.length]);
+
+  const effectiveLeaderBurn =
+    burnBleedMode === "off"
+      ? 0
+      : burnBleedMode === "manual"
+        ? project.options.leader_burn_width ?? 0
+        : detectedBurn.leader_ratio;
+
+  const effectiveTailBurn =
+    burnBleedMode === "off"
+      ? 0
+      : burnBleedMode === "manual"
+        ? project.options.tail_burn_width ?? 0
+        : detectedBurn.tail_ratio;
+
+  const effectiveBurnFeather = project.options.burn_feather ?? 0.09;
+  const effectiveBurnHalation = project.options.burn_halation ?? 0.6;
+
   useEffect(() => {
     if (activeStripIndex >= totalStrips) {
       setActiveStripIndex(Math.max(0, totalStrips - 1));
@@ -814,11 +914,12 @@ export function App() {
     project.layout.cols,
     project.layout.rows,
     project.layout.target_frame_count,
+    project.layout.cut_anchor,
     project.frames.length,
     project.notes.length,
   ]);
 
-  // Reposition floating ribbon when stage scrolls or viewport resizes
+  // Reposition floating ribbon when stage scrolls, viewport resizes, or layout changes
   useEffect(() => {
     if (!ribbonAnchor || appMode !== "studio") return;
     const syncRibbonRect = () => {
@@ -839,14 +940,25 @@ export function App() {
           : prev,
       );
     };
+    const raf = window.requestAnimationFrame(syncRibbonRect);
     const stage = lightboxStageRef.current;
     stage?.addEventListener("scroll", syncRibbonRect, { passive: true });
     window.addEventListener("resize", syncRibbonRect);
     return () => {
+      window.cancelAnimationFrame(raf);
       stage?.removeEventListener("scroll", syncRibbonRect);
       window.removeEventListener("resize", syncRibbonRect);
     };
-  }, [appMode, ribbonAnchor?.frameId]);
+  }, [
+    appMode,
+    ribbonAnchor?.frameId,
+    project.format,
+    project.layout.cols,
+    project.layout.rows,
+    project.layout.target_frame_count,
+    project.layout.cut_anchor,
+    project.frames.length,
+  ]);
 
   // 60fps stage-wide pointer & wheel tracking for the seamless WebGL optical loupe
   useEffect(() => {
@@ -2305,22 +2417,44 @@ export function App() {
             <div className={`sheet-strips-stack ${hasSplitMarkings ? "has-split-markings" : ""}`}>
               {visibleStripIndices.map((rowIdx) => {
                 const maxCols = project.layout.cols;
-                const rowCols = rowColsForLayout(project.layout, rowIdx, project.frames.length);
-                const start = rowIdx * maxCols;
+                const [startSlotIndex, rowCols] = rowRangeForLayout(
+                  project.layout,
+                  rowIdx,
+                  project.frames.length,
+                );
+                const alignRight = rowAlignRightForLayout(
+                  project.layout,
+                  rowIdx,
+                  project.frames.length,
+                );
                 const stripFrames = Array.from(
                   { length: rowCols },
-                  (_, c) => project.frames[start + c],
+                  (_, c) => project.frames[startSlotIndex + c],
                 );
+                const hasFirstCut = startSlotIndex === 0 && project.frames.length > 0;
+                const lastIdx = project.frames.length - 1;
+                const hasLastCut =
+                  project.frames.length > 0 &&
+                  lastIdx >= startSlotIndex &&
+                  lastIdx < startSlotIndex + rowCols;
+
                 return (
                   <FilmStrip
                     key={rowIdx}
                     rowIndex={rowIdx}
+                    startSlotIndex={startSlotIndex}
+                    alignRight={alignRight}
                     maxCols={maxCols}
                     rowCols={rowCols}
                     format={project.format}
                     preset={activePreset}
                     frames={stripFrames}
                     cutMarkings={computedCutMarkings}
+                    leaderBurnRatio={hasFirstCut ? effectiveLeaderBurn : 0}
+                    tailBurnRatio={hasLastCut ? effectiveTailBurn : 0}
+                    tailBurnCol={hasLastCut ? lastIdx - startSlotIndex : undefined}
+                    burnFeather={effectiveBurnFeather}
+                    burnHalation={effectiveBurnHalation}
                     selectedFrameId={selectedFrameId}
                     toolMode={toolMode}
                     loupeActive={loupeActive}
@@ -2448,6 +2582,7 @@ export function App() {
           activePenColor={activePenColor}
           overrideScope={overrideScope}
           onChangeOverrideScope={setOverrideScope}
+          detectedBurn={detectedBurn}
           receiverStatus={receiverStatus}
           exporting={exporting}
           exportProgress={exportProgress}
@@ -2473,7 +2608,14 @@ export function App() {
           }}
           onChangeFormat={(format: FilmFormat) => {
             const defaultLayout = FORMAT_META[format].layouts[0];
-            commitProject((p) => ({ ...p, format, layout: defaultLayout }));
+            commitProject((p) => ({
+              ...p,
+              format,
+              layout: {
+                ...defaultLayout,
+                cut_anchor: p.layout.cut_anchor ?? "start",
+              },
+            }));
           }}
           onChangeLayout={(layout: SheetLayout) => commitProject((p) => ({ ...p, layout }))}
           onUpdateProjectMeta={(patch) => commitProject((p) => ({ ...p, ...patch }))}

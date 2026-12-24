@@ -16,6 +16,7 @@ import type {
   FrameItem,
   ReceiverStatus,
   RescanReport,
+  RollBurnDetection,
   StartupCatalogStatus,
   WsheetProject,
 } from "./types";
@@ -84,6 +85,15 @@ export async function exportContactSheet(
   request: ExportRequest,
 ): Promise<ExportResult> {
   return invoke<ExportResult>("export_sheet_command", { project, request });
+}
+
+export async function detectRollBurnBleed(
+  project: WsheetProject,
+): Promise<RollBurnDetection> {
+  if (!isTauriRuntime()) {
+    return { leader_ratio: 0, tail_ratio: 0 };
+  }
+  return invoke<RollBurnDetection>("detect_roll_burn_bleed", { project });
 }
 
 export async function getReceiverStatus(): Promise<ReceiverStatus> {

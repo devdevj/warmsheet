@@ -1,7 +1,7 @@
 use crate::assets::{decode_image_to_rgb8, resolve_best_export_path};
 use crate::model::{
-    FrameItem, MarkerColor, MarkerKind, MarkerNote, NoteAnchor, NoteFontFamily, SheetSurface,
-    SplitMarker, StripRenderMode, WsheetProject,
+    BurnBleedMode, FrameItem, MarkerColor, MarkerKind, MarkerNote, NoteAnchor, NoteFontFamily,
+    SheetSurface, SplitMarker, StripRenderMode, WsheetProject,
 };
 use crate::presets::{
     BarcodeStyle, ColorPatchStyle, FilmCategory, FilmStockPreset, PerfStyle, RebateFontStyle,
@@ -149,6 +149,341 @@ pub struct ExportProgressEvent {
     pub total: usize,
     pub percent: u8,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq)]
+pub struct RollBurnDetection {
+    pub leader_ratio: f32,
+    pub tail_ratio: f32,
+}
+
+fn detect_edge_burn_core<F>(w: u32, h: u32, from_left: bool, pixel_rgb: F) -> f32
+where
+    F: Fn(u32, u32) -> (f32, f32, f32),
+{
+    if w == 0 || h == 0 {
+        return 0.0;
+    }
+
+    let y_start = ((h as f32 * 0.20).floor() as u32).min(h.saturating_sub(1));
+    let y_end = ((h as f32 * 0.80).ceil() as u32).max(y_start + 1).min(h);
+    let sample_rows = (y_end - y_start) as f64;
+    if sample_rows <= 0.0 {
+        return 0.0;
+    }
+
+    let is_burned_col = |x: u32| -> bool {
+        let mut burned_pixels = 0u32;
+        let mut sum_chroma = 0.0f64;
+        let mut sum_luma = 0.0f64;
+        let mut sum_luma_sq = 0.0f64;
+
+        for y in y_start..y_end {
+            let (r, g, b) = pixel_rgb(x, y);
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            let chroma = r.max(g).max(b) - r.min(g).min(b);
+            if luma > 235.0 && chroma <= 32.0 {
+                burned_pixels += 1;
+            }
+            sum_chroma += chroma as f64;
+            sum_luma += luma as f64;
+            sum_luma_sq += (luma as f64) * (luma as f64);
+        }
+
+        let burned_frac = burned_pixels as f64 / sample_rows;
+        let avg_chroma = sum_chroma / sample_rows;
+        let mean_luma = sum_luma / sample_rows;
+        let variance = (sum_luma_sq / sample_rows - mean_luma * mean_luma).max(0.0);
+        let luma_std = variance.sqrt();
+
+        burned_frac >= 0.75 && avg_chroma <= 26.0 && luma_std <= 28.0
+    };
+
+    let mut burned_cols = 0u32;
+    if from_left {
+        for x in 0..w {
+            if is_burned_col(x) {
+                burned_cols += 1;
+            } else {
+                break;
+            }
+        }
+    } else {
+        for x in (0..w).rev() {
+            if is_burned_col(x) {
+                burned_cols += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let burn_ratio = burned_cols as f32 / w as f32;
+    if !(0.05..=0.95).contains(&burn_ratio) {
+        0.0
+    } else {
+        burn_ratio
+    }
+}
+
+/// Smart edge-burn detector operating directly on an `RgbImage`.
+pub fn detect_edge_burn_from_rgb(rgb: &RgbImage, from_left: bool) -> f32 {
+    let (w, h) = rgb.dimensions();
+    detect_edge_burn_core(w, h, from_left, |x, y| {
+        let p = rgb.get_pixel(x, y);
+        (p[0] as f32, p[1] as f32, p[2] as f32)
+    })
+}
+
+/// Smart edge-burn detector operating directly on a `tiny_skia::Pixmap`.
+pub fn detect_edge_burn_from_pixmap(pm: &Pixmap, from_left: bool) -> f32 {
+    let w = pm.width();
+    let h = pm.height();
+    let pixels = pm.pixels();
+    let stride = w as usize;
+    detect_edge_burn_core(w, h, from_left, |x, y| {
+        let p = pixels[y as usize * stride + x as usize];
+        let a = p.alpha();
+        if a == 255 {
+            (p.red() as f32, p.green() as f32, p.blue() as f32)
+        } else if a == 0 {
+            (0.0, 0.0, 0.0)
+        } else {
+            let inv = 255.0 / a as f32;
+            (
+                (p.red() as f32 * inv).min(255.0),
+                (p.green() as f32 * inv).min(255.0),
+                (p.blue() as f32 * inv).min(255.0),
+            )
+        }
+    })
+}
+
+/// Detects leader (first frame, left edge) and tail (last frame, right edge) burn ratios
+/// using lightweight cropped previews matching each frame's current crop & format aspect ratio.
+pub fn detect_roll_burn_bleed(project: &WsheetProject) -> RollBurnDetection {
+    let total = project.frames.len();
+    if total == 0 {
+        return RollBurnDetection::default();
+    }
+
+    let proj_path = project.project_path.as_deref().map(Path::new);
+    let aspect = project.format.frame_aspect_ratio().max(0.2);
+    let target_w = 180u32;
+    let target_h = (180.0 / aspect).round().clamp(32.0, 360.0) as u32;
+
+    let decode_frame_cropped = |frame: &FrameItem| -> Option<Pixmap> {
+        let img_path = frame
+            .cached_preview_path
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| resolve_best_export_path(frame, proj_path))?;
+        let (rgb, _, _) = decode_image_to_rgb8(&img_path).ok()?;
+        render_cropped_frame_pixmap(
+            &rgb,
+            target_w,
+            target_h,
+            frame.crop.zoom,
+            frame.crop.dx,
+            frame.crop.dy,
+        )
+    };
+
+    if total == 1 {
+        if let Some(pm) = decode_frame_cropped(&project.frames[0]) {
+            return RollBurnDetection {
+                leader_ratio: detect_edge_burn_from_pixmap(&pm, true),
+                tail_ratio: detect_edge_burn_from_pixmap(&pm, false),
+            };
+        }
+        return RollBurnDetection::default();
+    }
+
+    let (leader_ratio, tail_ratio) = rayon::join(
+        || {
+            decode_frame_cropped(&project.frames[0])
+                .map(|pm| detect_edge_burn_from_pixmap(&pm, true))
+                .unwrap_or(0.0)
+        },
+        || {
+            decode_frame_cropped(&project.frames[total - 1])
+                .map(|pm| detect_edge_burn_from_pixmap(&pm, false))
+                .unwrap_or(0.0)
+        },
+    );
+
+    RollBurnDetection {
+        leader_ratio,
+        tail_ratio,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StripBurnParams {
+    leader_base_x: Option<f32>,
+    tail_base_x: Option<(f32, f32)>,
+    fw: f32,
+    mm_to_px: f32,
+    strip_h: f32,
+    rebate_h: f32,
+    frame_h: f32,
+    halation: f32,
+    is_matte_paper: bool,
+}
+
+#[inline]
+fn burn_wave_mm(yn: f32, seed: f32) -> f32 {
+    let tau = std::f32::consts::TAU;
+    0.36 * (yn * tau * 1.7 + seed).sin()
+        + 0.22 * (yn * tau * 3.9 + seed * 1.7).sin()
+        + 0.12 * (yn * tau * 7.3 + seed * 0.5).cos()
+}
+
+impl StripBurnParams {
+    fn is_active(&self) -> bool {
+        self.leader_base_x.is_some() || self.tail_base_x.is_some()
+    }
+
+    fn eval_t(&self, x: f32, y: f32) -> f32 {
+        let yn = y / self.strip_h.max(1.0);
+        let inv_span = 1.0 / (self.fw * 1.30).max(1e-4);
+        let mut t = 0.0f32;
+        if let Some(base_x) = self.leader_base_x {
+            let wave_px = burn_wave_mm(yn, 1.37) * self.mm_to_px;
+            let u = ((x - (base_x + wave_px - self.fw * 0.65)) * inv_span).clamp(0.0, 1.0);
+            let tl = 1.0 - (u * u * (3.0 - 2.0 * u));
+            if tl > t {
+                t = tl;
+            }
+        }
+        if let Some((base_x, max_x)) = self.tail_base_x {
+            if x <= max_x {
+                let wave_px = burn_wave_mm(yn, 4.19) * self.mm_to_px;
+                let u = (((base_x + wave_px + self.fw * 0.65) - x) * inv_span).clamp(0.0, 1.0);
+                let tt = 1.0 - (u * u * (3.0 - 2.0 * u));
+                if tt > t {
+                    t = tt;
+                }
+            }
+        }
+        t
+    }
+}
+
+/// Option A (Optical Contact Print) Leader / Tail burn bleed onto the strip rebate layer.
+/// Drawn AFTER rebate markings (washing them out authentically) and BEFORE sprockets and camera frame gates.
+fn apply_optical_burn_bleed(strip_pm: &mut Pixmap, params: &StripBurnParams) {
+    if !params.is_active() {
+        return;
+    }
+    let w = strip_pm.width() as usize;
+    let h = strip_pm.height() as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+
+    let gate_white = (253.0f32, 251.0f32, 248.0f32);
+    let outer_white = if params.is_matte_paper {
+        (231.0f32, 228.0f32, 223.0f32)
+    } else {
+        (245.0f32, 242.0f32, 237.0f32)
+    };
+    let inv_span = 1.0 / (params.fw * 1.30).max(1e-4);
+    let inv_strip_h = 1.0 / params.strip_h.max(1.0);
+    let inv_rebate_h = 1.0 / params.rebate_h.max(1.0);
+    let gate_bottom = params.rebate_h + params.frame_h;
+
+    let pixels = strip_pm.pixels_mut();
+    pixels.par_chunks_mut(w).enumerate().for_each(|(py, row)| {
+        let y = py as f32;
+        let yn = y * inv_strip_h;
+
+        let leader_edge = params
+            .leader_base_x
+            .map(|bx| bx + burn_wave_mm(yn, 1.37) * params.mm_to_px - params.fw * 0.65);
+        let tail_edge = params
+            .tail_base_x
+            .map(|(bx, max_x)| (bx + burn_wave_mm(yn, 4.19) * params.mm_to_px + params.fw * 0.65, max_x));
+
+        let d_out = if y < params.rebate_h {
+            ((params.rebate_h - y) * inv_rebate_h).clamp(0.0, 1.0)
+        } else if y > gate_bottom {
+            ((y - gate_bottom) * inv_rebate_h).clamp(0.0, 1.0)
+        } else {
+            0.35
+        };
+        let d_curve = d_out.powf(0.85);
+        let tr = gate_white.0 + (outer_white.0 - gate_white.0) * d_curve;
+        let tg = gate_white.1 + (outer_white.1 - gate_white.1) * d_curve;
+        let tb = gate_white.2 + (outer_white.2 - gate_white.2) * d_curve;
+
+        for (px, dst) in row.iter_mut().enumerate() {
+            let x = px as f32;
+            let mut t = 0.0f32;
+            if let Some(edge) = leader_edge {
+                let u = ((x - edge) * inv_span).clamp(0.0, 1.0);
+                let tl = 1.0 - (u * u * (3.0 - 2.0 * u));
+                if tl > t {
+                    t = tl;
+                }
+            }
+            if let Some((edge, max_x)) = tail_edge {
+                if x <= max_x {
+                    let u = ((edge - x) * inv_span).clamp(0.0, 1.0);
+                    let tt = 1.0 - (u * u * (3.0 - 2.0 * u));
+                    if tt > t {
+                        t = tt;
+                    }
+                }
+            }
+            if t <= 0.001 {
+                continue;
+            }
+
+            let a = dst.alpha();
+            if a == 0 {
+                continue;
+            }
+            let (sr, sg, sb) = if a == 255 {
+                (dst.red() as f32, dst.green() as f32, dst.blue() as f32)
+            } else {
+                let inv_a = 255.0 / a as f32;
+                (
+                    (dst.red() as f32 * inv_a).min(255.0),
+                    (dst.green() as f32 * inv_a).min(255.0),
+                    (dst.blue() as f32 * inv_a).min(255.0),
+                )
+            };
+
+            let edge_gate = (t / 0.15).clamp(0.0, 1.0);
+            let hal = (-((t - 0.45) / 0.24).powi(2)).exp() * params.halation * edge_gate;
+            let blend_alpha = (t * 0.96).clamp(0.0, 0.96);
+            let inv_b = 1.0 - blend_alpha;
+            let blended_r = sr * inv_b + tr * blend_alpha;
+            let blended_g = sg * inv_b + tg * blend_alpha;
+            let blended_b = sb * inv_b + tb * blend_alpha;
+
+            let out_r = (blended_r + 34.0 * hal).clamp(0.0, 255.0);
+            let out_g = (blended_g - 18.0 * hal).clamp(0.0, 255.0);
+            let out_b = (blended_b - 42.0 * hal).clamp(0.0, 255.0);
+
+            let out_a = if a == 255 {
+                255u8
+            } else {
+                (a as f32 + (255.0 - a as f32) * blend_alpha)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            let af = out_a as f32 / 255.0;
+            let pm_r = (out_r * af).round().clamp(0.0, out_a as f32) as u8;
+            let pm_g = (out_g * af).round().clamp(0.0, out_a as f32) as u8;
+            let pm_b = (out_b * af).round().clamp(0.0, out_a as f32) as u8;
+            if let Some(pm) = PremultipliedColorU8::from_rgba(pm_r, pm_g, pm_b, out_a) {
+                *dst = pm;
+            }
+        }
+    });
 }
 
 fn parse_hex_rgb(hex: &str) -> (u8, u8, u8) {
@@ -2778,8 +3113,42 @@ where
         preset.rebate_label.as_str()
     };
 
+    // Resolve effective leader & tail burn bleed ratios
+    let (leader_burn, tail_burn) = match project.options.burn_bleed_mode {
+        BurnBleedMode::Off => (0.0f32, 0.0f32),
+        BurnBleedMode::Auto => {
+            let lb = prepared_frames
+                .first()
+                .and_then(|o| o.as_ref())
+                .map(|pm| detect_edge_burn_from_pixmap(pm, true))
+                .unwrap_or(0.0);
+            let tb = prepared_frames
+                .last()
+                .and_then(|o| o.as_ref())
+                .map(|pm| detect_edge_burn_from_pixmap(pm, false))
+                .unwrap_or(0.0);
+            (lb, tb)
+        }
+        BurnBleedMode::Manual => (
+            project
+                .options
+                .leader_burn_width
+                .unwrap_or(0.0)
+                .clamp(0.0, 0.85),
+            project
+                .options
+                .tail_burn_width
+                .unwrap_or(0.0)
+                .clamp(0.0, 0.85),
+        ),
+    };
+    let burn_feather = project.options.burn_feather.clamp(0.02, 0.35);
+    let burn_halation = project.options.burn_halation.clamp(0.0, 1.0);
+    let is_matte_paper = !is_slide && matches!(project.options.surface, SheetSurface::MattePaper);
+
     for row in 0..rows {
-        let row_cols = project.layout.row_cols_for(row, project.frames.len());
+        let (row_start_idx, row_cols) = project.layout.row_range_for(row, project.frames.len());
+        let align_right = project.layout.row_align_right_for(row, project.frames.len());
         let is_truncated = row_cols < cols;
         let row_strip_w = if !is_120 {
             (row_cols as f32 * pitch_mm_135) * mm_to_px
@@ -2787,6 +3156,11 @@ where
             side_pad * 2.0
                 + row_cols as f32 * frame_w
                 + (row_cols.saturating_sub(1) as f32) * frame_gap
+        };
+        let row_strip_x = if align_right {
+            strip_x_base + (strip_w - row_strip_w)
+        } else {
+            strip_x_base
         };
 
         let strip_y = strips_y_start + row as f32 * (strip_h + strip_gap);
@@ -2798,7 +3172,7 @@ where
             0.0
         };
 
-        let strip_cx = strip_x_base + row_strip_w * 0.5;
+        let strip_cx = row_strip_x + row_strip_w * 0.5;
         let strip_cy = strip_y + strip_h * 0.5;
         let strip_xf = if strip_tilt_deg.abs() > 0.001 {
             Transform::from_translate(-strip_cx, -strip_cy)
@@ -2808,12 +3182,13 @@ where
             Transform::identity()
         };
 
-        // Strip-local pixmap sized strictly to `row_strip_w` so truncated last strips expose sheet background on the right
+        // Strip-local pixmap sized strictly to `row_strip_w` so truncated strips expose sheet background
         let sw_u = row_strip_w.ceil().max(4.0) as u32;
         let sh_u = strip_h.ceil().max(4.0) as u32;
         let mut strip_pm =
             Pixmap::new(sw_u, sh_u).ok_or_else(|| "Failed allocating strip pixmap".to_string())?;
 
+        // Layer 1: Film base + procedural grain + physical edge highlights
         strip_pm.fill(Color::from_rgba8(base_r, base_g, base_b, base_alpha));
 
         // Subtle film base grain on strip rebate
@@ -2857,12 +3232,13 @@ where
             Transform::identity(),
         );
 
-        // Subtle 1px vertical cut-edge highlight on truncated last film strip
+        // Subtle 1px vertical cut-edge highlight on truncated film strip (left edge if right-aligned, else right edge)
         if is_truncated {
             let cut_w = (1.2 * scale_f).max(1.0);
+            let cut_x = if align_right { 0.0 } else { row_strip_w - cut_w };
             fill_rect(
                 &mut strip_pm,
-                row_strip_w - cut_w,
+                cut_x,
                 0.0,
                 cut_w,
                 strip_h,
@@ -2871,54 +3247,17 @@ where
             );
         }
 
-        // Punch authentic KS-1870 / BH-1866 135 sprockets: 1.98mm × 2.80mm at exact 4.75mm pitch
-        // (8 perfs per 38mm frame pitch, or 14 perfs per 66.5mm XPan frame pitch)
-        if !is_120 {
-            let total_perfs = row_cols * perfs_per_frame;
-            let perf_w = MM135_PERF_W * mm_to_px;
-            let perf_h = MM135_PERF_H * mm_to_px;
-            let top_perf_y = MM135_TOP_PERF_Y * mm_to_px;
-            let bot_perf_y = MM135_BOT_PERF_Y * mm_to_px;
-
-            for pi in 0..total_perfs {
-                let cx_mm = (pi as f32 + 0.5) * MM135_PERF_PITCH;
-                let px = (cx_mm - MM135_PERF_W * 0.5) * mm_to_px;
-                for &py in &[top_perf_y, bot_perf_y] {
-                    let path_opt = match preset.perf_style {
-                        PerfStyle::Ks => rounded_rect_path(px, py, perf_w, perf_h, 0.48 * mm_to_px),
-                        PerfStyle::Bh1866 => bh1866_perf_path(px, py, perf_w, perf_h),
-                    };
-                    if let Some(path) = path_opt {
-                        let mut cut_paint = Paint::default();
-                        cut_paint.set_color(cutout_color);
-                        cut_paint.anti_alias = true;
-                        strip_pm.fill_path(
-                            &path,
-                            &cut_paint,
-                            FillRule::Winding,
-                            Transform::identity(),
-                            None,
-                        );
-
-                        let mut rim_paint = Paint::default();
-                        if is_slide {
-                            rim_paint.set_color(Color::from_rgba8(0, 0, 0, 48));
-                        } else {
-                            rim_paint.set_color(Color::from_rgba8(255, 255, 255, 26));
-                        }
-                        rim_paint.anti_alias = true;
-                        let mut rim_stroke = Stroke::default();
-                        rim_stroke.width = (1.3 * scale_f).max(1.2);
-                        strip_pm.stroke_path(
-                            &path,
-                            &rim_paint,
-                            &rim_stroke,
-                            Transform::identity(),
-                            None,
-                        );
-                    }
-                }
-            }
+        // Precompute strip-local X position for each frame gate in this row
+        let mut cursor_fx = side_pad;
+        let mut row_frame_fx: Vec<f32> = Vec::with_capacity(row_cols);
+        for col in 0..row_cols {
+            let micro_gap = if project.options.analog_feel && col > 0 {
+                (hash_f32(8800 + row as u32 * 41 + col as u32 * 13) - 0.5) * 2.4 * scale_f
+            } else {
+                0.0
+            };
+            row_frame_fx.push(cursor_fx + micro_gap);
+            cursor_fx += frame_w + frame_gap;
         }
 
         // Typography sizing proportional to physical rebate band (unified mm_to_px for 135 & 120)
@@ -2939,23 +3278,13 @@ where
         };
 
         // ------------------------------------------------------------------
-        // CAMERA FRAME GATES & REBATE TRACKS (0..row_cols only)
+        // Layer 2: REBATE TRACKS (drawn before Burn Bleed so burned zones wash out edge markings)
         // ------------------------------------------------------------------
-        let mut cursor_fx = side_pad;
-        let mut row_frame_fx: Vec<f32> = Vec::with_capacity(row_cols);
-        for col in 0..row_cols {
-            let micro_gap = if project.options.analog_feel && col > 0 {
-                (hash_f32(8800 + row as u32 * 41 + col as u32 * 13) - 0.5) * 2.4 * scale_f
-            } else {
-                0.0
-            };
-            let fx = cursor_fx + micro_gap;
-            row_frame_fx.push(fx);
-            let fy = rebate_h;
-            let frame_idx = row * cols + col;
-            let frame_opt: Option<&FrameItem> = project.frames.get(frame_idx);
-
-            if show_rebate_markings {
+        if show_rebate_markings {
+            for col in 0..row_cols {
+                let fx = row_frame_fx[col];
+                let frame_idx = row_start_idx + col;
+                let frame_opt: Option<&FrameItem> = project.frames.get(frame_idx);
                 let frame_num_str = frame_opt
                     .map(|f| f.frame_number.clone())
                     .unwrap_or_else(|| format!("{}", frame_idx + 1));
@@ -3654,9 +3983,135 @@ where
                     }
                 }
             }
+        }
 
-            // Camera frame gate with natural softened corners
-            let gate_radius = (2.0 * scale_f).max(1.5);
+        // ------------------------------------------------------------------
+        // Layer 3: Optical Contact Print Leader / Tail Burn Rebate Bleed
+        // ------------------------------------------------------------------
+        let leader_base_x = if row_start_idx == 0 && row_cols > 0 && leader_burn > 0.0 {
+            Some(row_frame_fx[0] + leader_burn * frame_w)
+        } else {
+            None
+        };
+        let tail_base_x = if total_frames > 0 && tail_burn > 0.0 {
+            let last_idx = total_frames - 1;
+            if last_idx >= row_start_idx && last_idx < row_start_idx + row_cols {
+                let last_col = last_idx - row_start_idx;
+                let fx_last = row_frame_fx[last_col];
+                let base_x = fx_last + (1.0 - tail_burn) * frame_w;
+                let max_x = if last_col + 1 == row_cols {
+                    row_strip_w
+                } else {
+                    fx_last + frame_w + frame_gap * 0.5
+                };
+                Some((base_x, max_x))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let burn_params = StripBurnParams {
+            leader_base_x,
+            tail_base_x,
+            fw: (burn_feather * frame_w).max(1.4 * mm_to_px),
+            mm_to_px,
+            strip_h,
+            rebate_h,
+            frame_h,
+            halation: burn_halation,
+            is_matte_paper,
+        };
+        if burn_params.is_active() {
+            apply_optical_burn_bleed(&mut strip_pm, &burn_params);
+        }
+
+        // ------------------------------------------------------------------
+        // Layer 4: Authentic KS-1870 / BH-1866 135 sprockets (drawn after Burn Bleed
+        //          so surface-aware hole contrast & rim remain crisp)
+        // ------------------------------------------------------------------
+        if !is_120 {
+            let total_perfs = row_cols * perfs_per_frame;
+            let perf_w = MM135_PERF_W * mm_to_px;
+            let perf_h = MM135_PERF_H * mm_to_px;
+            let top_perf_y = MM135_TOP_PERF_Y * mm_to_px;
+            let bot_perf_y = MM135_BOT_PERF_Y * mm_to_px;
+
+            for pi in 0..total_perfs {
+                let cx_mm = (pi as f32 + 0.5) * MM135_PERF_PITCH;
+                let cx_px = cx_mm * mm_to_px;
+                let px = (cx_mm - MM135_PERF_W * 0.5) * mm_to_px;
+                for &py in &[top_perf_y, bot_perf_y] {
+                    let cy_px = py + perf_h * 0.5;
+                    let local_t = if burn_params.is_active() {
+                        burn_params.eval_t(cx_px, cy_px)
+                    } else {
+                        0.0
+                    };
+                    let path_opt = match preset.perf_style {
+                        PerfStyle::Ks => rounded_rect_path(px, py, perf_w, perf_h, 0.48 * mm_to_px),
+                        PerfStyle::Bh1866 => bh1866_perf_path(px, py, perf_w, perf_h),
+                    };
+                    if let Some(path) = path_opt {
+                        let mut cut_paint = Paint::default();
+                        if is_slide || is_matte_paper {
+                            cut_paint.set_color(cutout_color);
+                        } else {
+                            // Darkroom: smoothly retain dark hole contrast over burned rebates
+                            let fill_alpha = (255.0 + (205.0 - 255.0) * local_t)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            cut_paint.set_color(Color::from_rgba8(9, 9, 11, fill_alpha));
+                        }
+                        cut_paint.anti_alias = true;
+                        strip_pm.fill_path(
+                            &path,
+                            &cut_paint,
+                            FillRule::Winding,
+                            Transform::identity(),
+                            None,
+                        );
+
+                        let mut rim_paint = Paint::default();
+                        if is_slide {
+                            rim_paint.set_color(Color::from_rgba8(0, 0, 0, 48));
+                        } else if is_matte_paper {
+                            let rim_alpha = (26.0 + (58.0 - 26.0) * local_t)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            rim_paint.set_color(Color::from_rgba8(105, 98, 90, rim_alpha));
+                        } else if local_t > 0.15 {
+                            let rim_alpha = (local_t * 68.0).round().clamp(0.0, 255.0) as u8;
+                            rim_paint.set_color(Color::from_rgba8(38, 34, 30, rim_alpha));
+                        } else {
+                            rim_paint.set_color(Color::from_rgba8(255, 255, 255, 26));
+                        }
+                        rim_paint.anti_alias = true;
+                        let mut rim_stroke = Stroke::default();
+                        rim_stroke.width = (1.3 * scale_f).max(1.2);
+                        strip_pm.stroke_path(
+                            &path,
+                            &rim_paint,
+                            &rim_stroke,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Layer 5: CAMERA FRAME GATES & PHOTO PIXMAPS (composited last so
+        //          burn bleed never alters interior photo pixels)
+        // ------------------------------------------------------------------
+        let gate_radius = (2.0 * scale_f).max(1.5);
+        for col in 0..row_cols {
+            let fx = row_frame_fx[col];
+            let fy = rebate_h;
+            let frame_idx = row_start_idx + col;
+            let frame_opt: Option<&FrameItem> = project.frames.get(frame_idx);
+
             if let Some(gate_path) = rounded_rect_path(fx, fy, frame_w, frame_h, gate_radius) {
                 let mut gate_bg = Paint::default();
                 gate_bg.set_color(Color::from_rgba8(6, 6, 8, 255));
@@ -3692,15 +4147,13 @@ where
                     // Record sheet-space frame rect for frame-anchored notes and unclipped grease-pencil markers
                     frame_rects.push((
                         frame.id.clone(),
-                        strip_x_base + fx,
+                        row_strip_x + fx,
                         strip_y + fy,
                         frame_w,
                         frame_h,
                     ));
                 }
             }
-
-            cursor_fx += frame_w + frame_gap;
         }
 
         // Composite the finished strip onto the contact sheet with analog micro-tilt
@@ -3709,12 +4162,12 @@ where
             blend_mode: tiny_skia::BlendMode::SourceOver,
             quality: tiny_skia::FilterQuality::Bilinear,
         };
-        let draw_xf = Transform::from_translate(strip_x_base, strip_y).post_concat(strip_xf);
+        let draw_xf = Transform::from_translate(row_strip_x, strip_y).post_concat(strip_xf);
         pixmap.draw_pixmap(0, 0, strip_pm.as_ref(), &paint, draw_xf, None);
 
         // Draw grease-pencil cut markers onto sheet pixmap (matching strip tilt) so ○ circles are never clipped at strip edges
         for col in 0..row_cols {
-            let frame_idx = row * cols + col;
+            let frame_idx = row_start_idx + col;
             if let Some(frame) = project.frames.get(frame_idx) {
                 if !matches!(frame.marker.kind, MarkerKind::None) {
                     if let Some((_, sfx, sfy, fw, fh)) =
@@ -3742,7 +4195,7 @@ where
             let max_label_right_x = w_f - margin_x * 0.65;
             let min_label_left_x = margin_x * 0.65;
             for col in 0..row_cols {
-                let frame_idx = row * cols + col;
+                let frame_idx = row_start_idx + col;
                 if let Some(&marking) = markings_by_idx.get(&frame_idx) {
                     let fx = row_frame_fx[col];
                     match marking.kind {
@@ -3751,10 +4204,10 @@ where
                                 let offset = (side_pad * 0.45)
                                     .max(2.0 * scale_f)
                                     .min((fx - 1.5 * scale_f).max(0.0));
-                                strip_x_base + offset
+                                row_strip_x + offset
                             } else {
                                 let prev_right = row_frame_fx[col - 1] + frame_w;
-                                strip_x_base + (prev_right + fx) * 0.5
+                                row_strip_x + (prev_right + fx) * 0.5
                             };
                             draw_cut_split_marking(
                                 &mut pixmap,
@@ -3773,7 +4226,7 @@ where
                             );
                         }
                         CutMarkingKind::Tick => {
-                            let cx = strip_x_base + fx + frame_w * 0.5;
+                            let cx = row_strip_x + fx + frame_w * 0.5;
                             let tick_penetration_px = if !is_120 {
                                 (MM135_TOP_PERF_Y + MM135_PERF_H * 0.72) * mm_to_px
                             } else {
@@ -4108,6 +4561,7 @@ mod tests {
     use crate::assets::import_disk_frame;
     use crate::model::{
         FrameCrop, FrameMarker, MarkerColor, MarkerKind, MarkerNote, NoteAnchor, SheetLayout,
+        StripCutAnchor,
     };
     use crate::presets::builtin_presets;
     use image::{ImageBuffer, Rgb};
@@ -4228,6 +4682,7 @@ mod tests {
             cols: 6,
             rows: 4,
             target_frame_count: Some(24),
+            cut_anchor: StripCutAnchor::Start,
         };
         project.film_stock_id = "fuji-velvia-50".into();
         for i in 0..26 {
@@ -4427,6 +4882,7 @@ mod tests {
             cols: 6,
             rows: 1,
             target_frame_count: Some(6),
+            cut_anchor: StripCutAnchor::Start,
         };
         project.recompute_stats();
 
@@ -4536,6 +4992,7 @@ mod tests {
                 cols: 6,
                 rows: 1,
                 target_frame_count: Some(6),
+                cut_anchor: StripCutAnchor::Start,
             };
             p
         };
@@ -4590,6 +5047,7 @@ mod tests {
             cols: 6,
             rows: 7,
             target_frame_count: Some(38),
+            cut_anchor: StripCutAnchor::Start,
         };
         for p in [portra, velvia, hp5, vision3, e100d, double_x] {
             let pm_web = render_contact_sheet_pixmap(&proj38, p, &ExportResolution::Web2400).unwrap();
@@ -4781,6 +5239,7 @@ mod tests {
             cols: 3,
             rows: 1,
             target_frame_count: Some(3),
+            cut_anchor: StripCutAnchor::Start,
         };
         let pm = render_contact_sheet_pixmap(&proj, portra, &ExportResolution::Web2400).unwrap();
 
@@ -4865,6 +5324,7 @@ mod tests {
             cols: 6,
             rows: 1,
             target_frame_count: Some(6),
+            cut_anchor: StripCutAnchor::Start,
         };
         project.recompute_stats();
 
@@ -5274,6 +5734,7 @@ mod tests {
             cols: 3,
             rows: 1,
             target_frame_count: Some(3),
+            cut_anchor: StripCutAnchor::Start,
         };
         xpan_3x1.frames = make_test_frames(3);
         xpan_3x1.recompute_stats();
@@ -5608,5 +6069,229 @@ mod tests {
                 "{label}: expected measurable tonal/grain variance (total_abs_delta={total_abs_delta})"
             );
         }
+    }
+
+    #[test]
+    fn detect_edge_burn_accuracy_on_half_burned_dark_and_all_white_images() {
+        let w = 360u32;
+        let h = 240u32;
+        let burn_w = (w as f32 * 0.45).round() as u32;
+
+        // 1. Half-burned image: left 45% warm white (#FAF8F4), right 55% dark scene
+        let half_burned: RgbImage = ImageBuffer::from_fn(w, h, |x, y| {
+            if x < burn_w {
+                Rgb([250, 248, 244])
+            } else {
+                Rgb([
+                    (28 + (x % 17)) as u8,
+                    (32 + (y % 15)) as u8,
+                    (40 + ((x + y) % 13)) as u8,
+                ])
+            }
+        });
+        let leader_ratio = detect_edge_burn_from_rgb(&half_burned, true);
+        let tail_ratio = detect_edge_burn_from_rgb(&half_burned, false);
+        assert!(
+            (0.40..=0.50).contains(&leader_ratio),
+            "Expected leader_ratio in 0.40..=0.50, got {leader_ratio}"
+        );
+        assert_eq!(tail_ratio, 0.0, "Expected tail_ratio == 0.0 on left-burned image");
+
+        // Verify detect_roll_burn_bleed end-to-end via cached preview / disk image
+        let tmp = tempfile::tempdir().unwrap();
+        let burned_path = tmp.path().join("frame_01_burned.png");
+        let dark_path = tmp.path().join("frame_02_dark.png");
+        half_burned.save(&burned_path).unwrap();
+
+        // 2. Normal dark image -> 0.0 on both sides
+        let dark_img: RgbImage = ImageBuffer::from_fn(w, h, |x, y| {
+            Rgb([
+                (26 + (x % 20)) as u8,
+                (30 + (y % 20)) as u8,
+                (36 + ((x + y) % 20)) as u8,
+            ])
+        });
+        dark_img.save(&dark_path).unwrap();
+        assert_eq!(detect_edge_burn_from_rgb(&dark_img, true), 0.0);
+        assert_eq!(detect_edge_burn_from_rgb(&dark_img, false), 0.0);
+
+        // 3. All-white (>95%) image -> protected, returns 0.0 on both sides
+        let all_white: RgbImage = ImageBuffer::from_fn(w, h, |_, _| Rgb([250, 248, 244]));
+        assert_eq!(detect_edge_burn_from_rgb(&all_white, true), 0.0);
+        assert_eq!(detect_edge_burn_from_rgb(&all_white, false), 0.0);
+
+        // 4. Thin white border (<5%) -> protected, returns 0.0
+        let thin_border: RgbImage = ImageBuffer::from_fn(w, h, |x, _| {
+            if x < 10 {
+                Rgb([250, 248, 244])
+            } else {
+                Rgb([30, 32, 38])
+            }
+        });
+        assert_eq!(detect_edge_burn_from_rgb(&thin_border, true), 0.0);
+
+        // 5. End-to-end roll detection with 2 frames (frame 0 half-burned, frame 1 dark)
+        let mut project = WsheetProject::default();
+        let f0 = import_disk_frame(&burned_path, None, tmp.path(), 0).unwrap();
+        let f1 = import_disk_frame(&dark_path, None, tmp.path(), 1).unwrap();
+        project.frames = vec![f0, f1];
+        project.recompute_stats();
+
+        let detected = detect_roll_burn_bleed(&project);
+        assert!(
+            (0.40..=0.50).contains(&detected.leader_ratio),
+            "Expected roll leader_ratio in 0.40..=0.50, got {}",
+            detected.leader_ratio
+        );
+        assert_eq!(detected.tail_ratio, 0.0);
+    }
+
+    #[test]
+    fn burn_bleed_brightens_rebate_pixels_and_end_anchor_right_aligns_first_strip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = 360u32;
+        let h = 240u32;
+        let burn_w = (w as f32 * 0.45).round() as u32;
+
+        // Synthetic left-45% half-burned frame (#FAF8F4 + dark right side)
+        let half_burned: RgbImage = ImageBuffer::from_fn(w, h, |x, _| {
+            if x < burn_w {
+                Rgb([250, 248, 244])
+            } else {
+                Rgb([28, 30, 36])
+            }
+        });
+        let burned_path = tmp.path().join("half_burned.png");
+        half_burned.save(&burned_path).unwrap();
+
+        let red_img: RgbImage = ImageBuffer::from_fn(240, 160, |_, _| Rgb([210, 55, 55]));
+        let red_path = tmp.path().join("red_cut.png");
+        red_img.save(&red_path).unwrap();
+
+        let all = builtin_presets();
+        let portra = all.iter().find(|p| p.id == "kodak-portra-400").unwrap();
+        let velvia = all.iter().find(|p| p.id == "fuji-velvia-50").unwrap();
+
+        // Part A: Verify Optical Burn Bleed brightens cut 0's top-left rebate in both Darkroom & MattePaper,
+        //         while BurnBleedMode::Off keeps the exact same pixel dark (< 50 luma).
+        let mut base_proj = WsheetProject::default();
+        base_proj.options.analog_feel = false;
+        base_proj.options.show_header_metadata = false;
+        base_proj.options.strip_render_mode = StripRenderMode::ContactPrint;
+        base_proj.layout = SheetLayout {
+            preset_id: "6x1".into(),
+            cols: 6,
+            rows: 1,
+            target_frame_count: Some(6),
+            cut_anchor: StripCutAnchor::Start,
+        };
+        let f0 = import_disk_frame(&burned_path, None, tmp.path(), 0).unwrap();
+        base_proj.frames.push(f0);
+        base_proj.recompute_stats();
+
+        // Reproduce exact strip coordinates for 2400x3000 with no header, 1 row of 6 cols
+        let content_w = 2400.0 - 240.0;
+        let strip_w_mm = 6.0 * MM135_PITCH;
+        let mm_to_px = content_w / strip_w_mm;
+        let strip_h = MM135_STRIP_H * mm_to_px;
+        let strips_top = 92.0 + 18.0;
+        let strips_avail_h = 3000.0 - strips_top - 86.0;
+        let strip_y = strips_top + (strips_avail_h - strip_h) * 0.35;
+        let strip_x = 120.0f32;
+        let fx0_mm = MM135_FRAME_GAP * 0.5;
+        // Sample inside top inner rebate (y = 5.15mm, clear of sprockets & text) on the left burned side of frame 0 (fx0 + 4.5mm)
+        let sample_x = (strip_x + (fx0_mm + 4.5) * mm_to_px).round() as u32;
+        let sample_y = (strip_y + 5.15 * mm_to_px).round() as u32;
+        let luma_of = |pm: &Pixmap, x: u32, y: u32| -> f32 {
+            let p = pm.pixel(x, y).unwrap();
+            0.299 * p.red() as f32 + 0.587 * p.green() as f32 + 0.114 * p.blue() as f32
+        };
+
+        for (label, surface) in [
+            ("Darkroom", SheetSurface::Darkroom),
+            ("MattePaper", SheetSurface::MattePaper),
+        ] {
+            let mut auto_proj = base_proj.clone();
+            auto_proj.options.surface = surface.clone();
+            auto_proj.options.burn_bleed_mode = BurnBleedMode::Auto;
+            let pm_auto =
+                render_contact_sheet_pixmap(&auto_proj, portra, &ExportResolution::Web2400)
+                    .unwrap();
+            let auto_luma = luma_of(&pm_auto, sample_x, sample_y);
+            assert!(
+                auto_luma > 180.0,
+                "{label} BurnBleedMode::Auto should brighten top-left rebate (luma={auto_luma})"
+            );
+
+            let mut off_proj = base_proj.clone();
+            off_proj.options.surface = surface;
+            off_proj.options.burn_bleed_mode = BurnBleedMode::Off;
+            let pm_off =
+                render_contact_sheet_pixmap(&off_proj, portra, &ExportResolution::Web2400)
+                    .unwrap();
+            let off_luma = luma_of(&pm_off, sample_x, sample_y);
+            assert!(
+                off_luma < 50.0,
+                "{label} BurnBleedMode::Off should keep top-left rebate dark (luma={off_luma})"
+            );
+        }
+
+        // Part B: StripCutAnchor::End with 14 cuts, 6 cols -> Row 0 has 2 cuts aligned RIGHT,
+        //         exposing sheet background on the left side of Row 0!
+        let mut end_proj = WsheetProject::default();
+        end_proj.layout = SheetLayout {
+            preset_id: "6x6".into(),
+            cols: 6,
+            rows: 6,
+            target_frame_count: None,
+            cut_anchor: StripCutAnchor::End,
+        };
+        end_proj.film_stock_id = "fuji-velvia-50".into();
+        end_proj.options.analog_feel = false;
+        end_proj.options.show_header_metadata = false;
+        for i in 0..14 {
+            let f = import_disk_frame(&red_path, None, tmp.path(), i).unwrap();
+            end_proj.frames.push(f);
+        }
+        end_proj.recompute_stats();
+
+        assert_eq!(end_proj.layout.total_rows_for(14), 3);
+        assert_eq!(end_proj.layout.row_range_for(0, 14), (0, 2));
+        assert!(end_proj.layout.row_align_right_for(0, 14));
+
+        let pm_end =
+            render_contact_sheet_pixmap(&end_proj, velvia, &ExportResolution::Web2400).unwrap();
+
+        // Compute exact vertical band of Row 0 for 3 rows (no header, no cut markings)
+        let r3_strip_h = MM135_STRIP_H * mm_to_px;
+        let r3_gap = 26.0f32;
+        let r3_total_h = 3.0 * r3_strip_h + 2.0 * r3_gap;
+        let row0_y = strips_top + (strips_avail_h - r3_total_h).max(0.0) * 0.35;
+        let y0 = (row0_y + 6.0 * mm_to_px).round() as u32;
+        let y1 = (row0_y + 28.0 * mm_to_px).round() as u32;
+
+        // Left side of Row 0 (col 0..1 region, x = 450) should expose bright 5000K lightbox background
+        // Right side of Row 0 (col 4..5 region, x = 1950) should show the right-aligned 2-cut strip (dark/red)
+        let mut bright_left = 0usize;
+        let mut strip_or_red_right = 0usize;
+        for y in y0..y1 {
+            let pl = pm_end.pixel(450, y).unwrap();
+            if pl.red() > 210 && pl.green() > 205 && pl.blue() > 195 {
+                bright_left += 1;
+            }
+            let pr = pm_end.pixel(1950, y).unwrap();
+            if (pr.red() > 160 && pr.green() < 100) || (pr.red() < 40 && pr.green() < 40) {
+                strip_or_red_right += 1;
+            }
+        }
+        let sampled_h = (y1 - y0) as usize;
+        assert_eq!(
+            bright_left, sampled_h,
+            "Row 0 left area must be completely empty sheet background under StripCutAnchor::End (got {bright_left}/{sampled_h})"
+        );
+        assert!(
+            strip_or_red_right > sampled_h / 2,
+            "Row 0 right area must contain the right-aligned 2-cut film strip (got {strip_or_red_right}/{sampled_h})"
+        );
     }
 }

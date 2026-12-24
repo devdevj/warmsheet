@@ -20,6 +20,7 @@ import {
   getRollMetadataDefaults,
   normalizeFrameMetaAgainstDefaults,
   type BarcodeStyle,
+  type BurnBleedMode,
   type CatalogFacets,
   type DateSessionEntry,
   type ExportFormat,
@@ -39,7 +40,9 @@ import {
   type OverrideScope,
   type PerfStyle,
   type ReceiverStatus,
+  type RollBurnDetection,
   type SheetLayout,
+  type StripCutAnchor,
   type ToolMode,
   type WsheetProject,
 } from "../types";
@@ -56,6 +59,7 @@ interface InspectorProps {
   activePenColor: MarkerColor;
   overrideScope: OverrideScope;
   onChangeOverrideScope: (scope: OverrideScope) => void;
+  detectedBurn: RollBurnDetection;
   receiverStatus: ReceiverStatus;
   exporting: boolean;
   exportProgress: ExportProgressEvent | null;
@@ -106,6 +110,7 @@ export const Inspector: React.FC<InspectorProps> = ({
   activePenColor,
   overrideScope,
   onChangeOverrideScope,
+  detectedBurn,
   receiverStatus,
   exporting,
   exportProgress,
@@ -695,6 +700,7 @@ export const Inspector: React.FC<InspectorProps> = ({
                         onChangeLayout({
                           ...lay,
                           target_frame_count: project.layout.target_frame_count ?? null,
+                          cut_anchor: project.layout.cut_anchor ?? "start",
                         })
                       }
                     >
@@ -757,6 +763,44 @@ export const Inspector: React.FC<InspectorProps> = ({
                   />
                 </div>
               </div>
+
+              <div className="field-row">
+                <span className="field-label">
+                  <span>STRIP CUT</span>
+                  <span>
+                    {(project.layout.cut_anchor ?? "start") === "end"
+                      ? "END · RIGHT"
+                      : "START · LEFT"}
+                  </span>
+                </span>
+                <div className="inspector-seg-group cols-2" role="group" aria-label="Strip cut anchor">
+                  {(
+                    [
+                      { id: "start" as StripCutAnchor, label: "START (앞부터)" },
+                      { id: "end" as StripCutAnchor, label: "END (뒤부터)" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`inspector-seg-btn ${(project.layout.cut_anchor ?? "start") === opt.id ? "active" : ""}`}
+                      onClick={() =>
+                        onChangeLayout({
+                          ...project.layout,
+                          cut_anchor: opt.id,
+                        })
+                      }
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                {(project.layout.cut_anchor ?? "start") === "end" && (
+                  <div className="cut-anchor-hint">
+                    짧은 앞 스트립을 첫 줄 우측 끝에 정렬
+                  </div>
+                )}
+              </div>
             </div>
 
             <div className="panel-section">
@@ -796,6 +840,156 @@ export const Inspector: React.FC<InspectorProps> = ({
                   </button>
                 </div>
               </div>
+
+              {(() => {
+                const burnMode: BurnBleedMode = project.options.burn_bleed_mode ?? "auto";
+                const leaderPct = Math.round(detectedBurn.leader_ratio * 100);
+                const tailPct = Math.round(detectedBurn.tail_ratio * 100);
+                const hasDetected = leaderPct > 0 || tailPct > 0;
+                const autoBadgeText =
+                  leaderPct > 0 && tailPct > 0
+                    ? `DETECTED · #1 L ${leaderPct}% · #${project.frames.length} R ${tailPct}%`
+                    : leaderPct > 0
+                      ? `DETECTED · #1 LEFT ${leaderPct}%`
+                      : tailPct > 0
+                        ? `DETECTED · #${project.frames.length} RIGHT ${tailPct}%`
+                        : "NONE";
+
+                const manualLeaderPct = Math.round((project.options.leader_burn_width ?? 0) * 100);
+                const manualTailPct = Math.round((project.options.tail_burn_width ?? 0) * 100);
+                const manualFeatherPct = Math.round((project.options.burn_feather ?? 0.09) * 100);
+                const manualHalationPct = Math.round((project.options.burn_halation ?? 0.6) * 100);
+
+                return (
+                  <div className="field-row">
+                    <span className="field-label">
+                      <span>LEADER / TAIL BURN</span>
+                      <span>{burnMode.toUpperCase()}</span>
+                    </span>
+                    <div
+                      className="inspector-seg-group cols-3"
+                      role="group"
+                      aria-label="Leader and tail burn bleed mode"
+                    >
+                      {(["auto", "off", "manual"] as BurnBleedMode[]).map((mode) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          className={`inspector-seg-btn ${burnMode === mode ? "active" : ""}`}
+                          onClick={() => {
+                            if (mode === "manual") {
+                              onUpdateOptions({
+                                burn_bleed_mode: "manual",
+                                leader_burn_width:
+                                  project.options.leader_burn_width ??
+                                  Math.min(0.85, Math.round(detectedBurn.leader_ratio * 100) / 100),
+                                tail_burn_width:
+                                  project.options.tail_burn_width ??
+                                  Math.min(0.85, Math.round(detectedBurn.tail_ratio * 100) / 100),
+                              });
+                            } else {
+                              onUpdateOptions({ burn_bleed_mode: mode });
+                            }
+                          }}
+                        >
+                          {mode.toUpperCase()}
+                        </button>
+                      ))}
+                    </div>
+
+                    {burnMode === "auto" && (
+                      <div className={`burn-status-badge ${hasDetected ? "is-detected" : ""}`}>
+                        <span className="burn-status-dot" />
+                        <span className="burn-status-text">{autoBadgeText}</span>
+                      </div>
+                    )}
+
+                    {burnMode === "manual" && (
+                      <div className="burn-sliders-panel">
+                        <div className="burn-slider-row">
+                          <span className="field-label">
+                            <span>LEADER (#1 LEFT)</span>
+                            <span>{manualLeaderPct}%</span>
+                          </span>
+                          <input
+                            type="range"
+                            className="lab-range"
+                            min={0}
+                            max={85}
+                            step={1}
+                            value={manualLeaderPct}
+                            onChange={(e) =>
+                              onUpdateOptions({
+                                leader_burn_width: Number(e.target.value) / 100,
+                              })
+                            }
+                          />
+                        </div>
+
+                        <div className="burn-slider-row">
+                          <span className="field-label">
+                            <span>TAIL (LAST RIGHT)</span>
+                            <span>{manualTailPct}%</span>
+                          </span>
+                          <input
+                            type="range"
+                            className="lab-range"
+                            min={0}
+                            max={85}
+                            step={1}
+                            value={manualTailPct}
+                            onChange={(e) =>
+                              onUpdateOptions({
+                                tail_burn_width: Number(e.target.value) / 100,
+                              })
+                            }
+                          />
+                        </div>
+
+                        <div className="burn-slider-row">
+                          <span className="field-label">
+                            <span>FEATHER</span>
+                            <span>{manualFeatherPct}%</span>
+                          </span>
+                          <input
+                            type="range"
+                            className="lab-range"
+                            min={2}
+                            max={30}
+                            step={1}
+                            value={manualFeatherPct}
+                            onChange={(e) =>
+                              onUpdateOptions({
+                                burn_feather: Number(e.target.value) / 100,
+                              })
+                            }
+                          />
+                        </div>
+
+                        <div className="burn-slider-row">
+                          <span className="field-label">
+                            <span>HALATION</span>
+                            <span>{manualHalationPct}%</span>
+                          </span>
+                          <input
+                            type="range"
+                            className="lab-range"
+                            min={0}
+                            max={100}
+                            step={5}
+                            value={manualHalationPct}
+                            onChange={(e) =>
+                              onUpdateOptions({
+                                burn_halation: Number(e.target.value) / 100,
+                              })
+                            }
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div
                 className="toggle-row"

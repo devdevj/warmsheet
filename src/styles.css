@@ -2798,6 +2798,125 @@ select {
 }
 
 /* =========================================================
+   STRIP CUT ANCHOR & OPTICAL LEADER / TAIL BURN CONTROLS
+   ========================================================= */
+.inspector-seg-group {
+  display: grid;
+  border: 1px solid var(--hairline);
+  background: var(--bg-field);
+}
+
+.inspector-seg-group.cols-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.inspector-seg-group.cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.inspector-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 25px;
+  padding: 0 6px;
+  background: transparent;
+  border: none;
+  border-right: 1px solid var(--hairline);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.1s ease, color 0.1s ease;
+}
+
+.inspector-seg-btn:last-child {
+  border-right: none;
+}
+
+.inspector-seg-btn:hover {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.inspector-seg-btn.active {
+  background: var(--accent-amber-dim);
+  color: var(--accent-amber);
+  font-weight: 600;
+}
+
+.cut-anchor-hint {
+  font-family: var(--font-ui);
+  font-size: 10px;
+  line-height: 1.35;
+  color: var(--text-muted);
+  padding: 1px 2px 0;
+}
+
+.burn-status-badge {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  background: var(--bg-card);
+  border: 1px solid var(--hairline);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.burn-status-badge.is-detected {
+  border-color: rgba(224, 159, 62, 0.45);
+  background: rgba(224, 159, 62, 0.08);
+  color: var(--accent-amber);
+}
+
+.burn-status-dot {
+  width: 5px;
+  height: 5px;
+  flex-shrink: 0;
+  background: var(--text-muted);
+}
+
+.burn-status-badge.is-detected .burn-status-dot {
+  background: var(--accent-amber);
+}
+
+.burn-status-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.burn-sliders-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 9px;
+  background: var(--bg-card);
+  border: 1px solid var(--hairline);
+}
+
+.burn-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.burn-slider-row .field-label {
+  font-size: 9.5px;
+}
+
+.burn-slider-row .lab-range {
+  margin: 4px 0 1px;
+}
+
+/* =========================================================
    APPLE APERTURE / SCHNEIDER WEBGL OPTICAL LOUPE
    ========================================================= */
 .loupe-floating-root {

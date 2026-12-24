@@ -48,11 +48,21 @@ export type FilmFormat =
   | "120_6x12"
   | "120_6x17";
 
+export type StripCutAnchor = "start" | "end";
+
+export type BurnBleedMode = "auto" | "off" | "manual";
+
+export interface RollBurnDetection {
+  leader_ratio: number;
+  tail_ratio: number;
+}
+
 export interface SheetLayout {
   preset_id: string;
   cols: number;
   rows: number;
   target_frame_count?: number | null;
+  cut_anchor?: StripCutAnchor;
 }
 
 export function effectiveSlotCount(layout: SheetLayout, actualFrames: number): number {
@@ -70,16 +80,39 @@ export function totalRowsForLayout(layout: SheetLayout, actualFrames: number): n
   return Math.max(1, Math.ceil(effectiveSlotCount(layout, actualFrames) / cols));
 }
 
+export function rowRangeForLayout(
+  layout: SheetLayout,
+  row: number,
+  actualFrames: number,
+): [number, number] {
+  const cols = Math.max(1, layout.cols);
+  const totalSlots = effectiveSlotCount(layout, actualFrames);
+  const totalRows = totalRowsForLayout(layout, actualFrames);
+  const rem = totalSlots % cols;
+  if ((layout.cut_anchor ?? "start") === "end" && rem > 0) {
+    if (row === 0) return [0, rem];
+    return [rem + (row - 1) * cols, cols];
+  }
+  const count = row + 1 < totalRows || rem === 0 ? cols : rem;
+  return [row * cols, count];
+}
+
+export function rowAlignRightForLayout(
+  layout: SheetLayout,
+  row: number,
+  actualFrames: number,
+): boolean {
+  const cols = Math.max(1, layout.cols);
+  const rem = effectiveSlotCount(layout, actualFrames) % cols;
+  return (layout.cut_anchor ?? "start") === "end" && row === 0 && rem > 0;
+}
+
 export function rowColsForLayout(
   layout: SheetLayout,
   row: number,
   actualFrames: number,
 ): number {
-  const cols = Math.max(1, layout.cols);
-  const totalRows = totalRowsForLayout(layout, actualFrames);
-  if (row + 1 < totalRows) return cols;
-  const rem = effectiveSlotCount(layout, actualFrames) % cols;
-  return rem === 0 ? cols : rem;
+  return rowRangeForLayout(layout, row, actualFrames)[1];
 }
 
 export function formatCutDistribution(layout: SheetLayout, actualFrames: number): string {
@@ -97,6 +130,9 @@ export function formatCutDistribution(layout: SheetLayout, actualFrames: number)
   }
   if (rem === 0) {
     return `${prefix}${totalSlots} CUTS (${totalRows}×${cols})`;
+  }
+  if ((layout.cut_anchor ?? "start") === "end") {
+    return `${prefix}${totalSlots} CUTS (${rem} + ${totalRows - 1}×${cols})`;
   }
   return `${prefix}${totalSlots} CUTS (${totalRows - 1}×${cols} + ${rem})`;
 }
@@ -190,6 +226,11 @@ export interface SheetOptions {
   show_split_and_cut_marks?: boolean;
   surface: SheetSurface;
   strip_render_mode?: StripRenderMode;
+  burn_bleed_mode?: BurnBleedMode;
+  leader_burn_width?: number | null;
+  tail_burn_width?: number | null;
+  burn_feather?: number;
+  burn_halation?: number;
 }
 
 export interface DateSessionEntry {

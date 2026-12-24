@@ -53,12 +53,19 @@ const MM120_BOT_MID_Y = 60.1;
 
 interface FilmStripProps {
   rowIndex: number;
+  startSlotIndex: number;
+  alignRight?: boolean;
   maxCols: number;
   rowCols: number;
   format: FilmFormat;
   preset: FilmStockPreset;
   frames: (FrameItem | undefined)[];
   cutMarkings?: ComputedCutMarking[];
+  leaderBurnRatio?: number;
+  tailBurnRatio?: number;
+  tailBurnCol?: number;
+  burnFeather?: number;
+  burnHalation?: number;
   selectedFrameId: string | null;
   toolMode: ToolMode;
   loupeActive: boolean;
@@ -88,6 +95,62 @@ interface FilmStripProps {
     clientY: number,
     gateRect: { left: number; top: number; width: number; height: number },
   ) => void;
+}
+
+const TAU = Math.PI * 2;
+
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function burnWaveMm(yn: number, seed: number): number {
+  return (
+    0.36 * Math.sin(yn * TAU * 1.7 + seed) +
+    0.22 * Math.sin(yn * TAU * 3.9 + seed * 1.7) +
+    0.12 * Math.cos(yn * TAU * 7.3 + seed * 0.5)
+  );
+}
+
+function evalBurnStrengthMm(
+  xMm: number,
+  yMm: number,
+  stripW: number,
+  stripH: number,
+  frameW: number,
+  sidePad: number,
+  pitch: number,
+  frameGap: number,
+  rowCols: number,
+  leaderRatio: number,
+  tailRatio: number,
+  tailCol: number | undefined,
+  feather: number,
+): number {
+  const fwMm = Math.max(1.4, feather * frameW);
+  const invSpan = 1 / (fwMm * 1.3);
+  const halfSpan = fwMm * 0.65;
+  const yn = yMm / Math.max(1e-4, stripH);
+
+  let tL = 0;
+  if (leaderRatio > 0.001) {
+    const baseX = sidePad + leaderRatio * frameW;
+    const u = clamp01((xMm - (baseX + burnWaveMm(yn, 1.37) - halfSpan)) * invSpan);
+    tL = 1 - u * u * (3 - 2 * u);
+  }
+
+  let tR = 0;
+  if (tailRatio > 0.001 && tailCol != null && tailCol >= 0 && tailCol < rowCols) {
+    const fxLast = sidePad + tailCol * pitch;
+    const maxTailX =
+      tailCol === rowCols - 1 ? stripW : fxLast + frameW + frameGap * 0.5;
+    if (xMm <= maxTailX) {
+      const baseX = fxLast + (1 - tailRatio) * frameW;
+      const u = clamp01((baseX + burnWaveMm(yn, 4.19) + halfSpan - xMm) * invSpan);
+      tR = 1 - u * u * (3 - 2 * u);
+    }
+  }
+
+  return tL > tR ? tL : tR;
 }
 
 function buildBh1866Path(x: number, y: number, w: number, h: number): string {
@@ -552,12 +615,19 @@ function computeFrameImageStyle(
 
 export const FilmStrip: React.FC<FilmStripProps> = ({
   rowIndex,
+  startSlotIndex,
+  alignRight = false,
   maxCols,
   rowCols,
   format,
   preset,
   frames,
   cutMarkings,
+  leaderBurnRatio = 0,
+  tailBurnRatio = 0,
+  tailBurnCol,
+  burnFeather = 0.09,
+  burnHalation = 0.6,
   selectedFrameId,
   toolMode,
   loupeActive,
@@ -794,6 +864,146 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
 
   const stripWidthPct = (geom.stripW / Math.max(1, geom.fullStripW)) * 100;
 
+  const effLeaderBurn = Math.max(0, Math.min(0.95, leaderBurnRatio));
+  const validTailCol =
+    tailBurnCol != null && tailBurnCol >= 0 && tailBurnCol < rowCols
+      ? tailBurnCol
+      : undefined;
+  const effTailBurn =
+    validTailCol !== undefined ? Math.max(0, Math.min(0.95, tailBurnRatio)) : 0;
+  const effBurnFeather = Math.max(0.02, Math.min(0.35, burnFeather));
+  const effBurnHalation = Math.max(0, Math.min(1, burnHalation));
+  const hasOpticalBurn = effLeaderBurn > 0.001 || effTailBurn > 0.001;
+
+  // Optical Contact Print Leader / Tail Burn Bleed overlay PNG (matches Rust exporter.rs 1:1)
+  const burnOverlayUrl = useMemo(() => {
+    if (!hasOpticalBurn || typeof document === "undefined") return null;
+
+    const w = Math.max(1, Math.round(geom.stripW * 2.2));
+    const h = Math.max(1, Math.round(geom.stripH * 2.2));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+
+    const imgData = ctx.createImageData(w, h);
+    const data = imgData.data;
+
+    const mmToPx = w / geom.stripW;
+    const mmToPxY = h / geom.stripH;
+    const frameW = geom.frameW * mmToPx;
+    const rebateH = geom.rebateH * mmToPxY;
+    const frameH = geom.frameH * mmToPxY;
+    const sidePad = geom.sidePad * mmToPx;
+    const pitch = geom.pitch * mmToPx;
+    const fw = Math.max(1.4 * mmToPx, effBurnFeather * frameW);
+    const invSpan = 1 / (fw * 1.3);
+    const halfSpan = fw * 0.65;
+
+    const leaderBaseX = sidePad + effLeaderBurn * frameW;
+    const fxLast = validTailCol !== undefined ? sidePad + validTailCol * pitch : 0;
+    const tailBaseX = fxLast + (1 - effTailBurn) * frameW;
+    const maxTailX =
+      validTailCol === undefined
+        ? -1
+        : validTailCol === rowCols - 1
+          ? w
+          : fxLast + frameW + geom.frameGap * 0.5 * mmToPx;
+
+    const isMatteNeg = surface === "matte_paper" && !isSlide;
+    const outerR = isMatteNeg ? 231 : 245;
+    const outerG = isMatteNeg ? 228 : 242;
+    const outerB = isMatteNeg ? 223 : 237;
+    const innerR = 253;
+    const innerG = 251;
+    const innerB = 248;
+
+    const botGateEnd = rebateH + frameH;
+    const botRebateSpan = Math.max(1, h - botGateEnd);
+    const topRebateSpan = Math.max(1, rebateH);
+
+    for (let y = 0; y < h; y++) {
+      const yn = y / h;
+      let dOut: number;
+      if (y < rebateH) {
+        dOut = clamp01((rebateH - y) / topRebateSpan);
+      } else if (y >= botGateEnd) {
+        dOut = clamp01((y - botGateEnd) / botRebateSpan);
+      } else {
+        dOut = 0.35;
+      }
+      const dCurve = Math.pow(dOut, 0.85);
+      const targetR = innerR + (outerR - innerR) * dCurve;
+      const targetG = innerG + (outerG - innerG) * dCurve;
+      const targetB = innerB + (outerB - innerB) * dCurve;
+
+      const leaderEdge =
+        effLeaderBurn > 0.001
+          ? leaderBaseX + burnWaveMm(yn, 1.37) * mmToPx - halfSpan
+          : -1e9;
+      const tailEdge =
+        effTailBurn > 0.001
+          ? tailBaseX + burnWaveMm(yn, 4.19) * mmToPx + halfSpan
+          : 1e9;
+
+      const rowOff = y * w * 4;
+      for (let x = 0; x < w; x++) {
+        let tL = 0;
+        if (effLeaderBurn > 0.001) {
+          const uL = clamp01((x - leaderEdge) * invSpan);
+          tL = 1 - uL * uL * (3 - 2 * uL);
+        }
+        let tR = 0;
+        if (effTailBurn > 0.001 && x <= maxTailX) {
+          const uR = clamp01((tailEdge - x) * invSpan);
+          tR = 1 - uR * uR * (3 - 2 * uR);
+        }
+        const t = tL > tR ? tL : tR;
+        if (t <= 0.0005) continue;
+
+        const edgeGate = t >= 0.15 ? 1 : t / 0.15;
+        const dt = (t - 0.45) / 0.24;
+        const hal = Math.exp(-(dt * dt)) * effBurnHalation * edgeGate;
+        const blendAlpha = Math.min(0.96, Math.max(0, t * 0.96));
+        const outAlpha = Math.min(0.96, Math.max(blendAlpha, hal * 0.55));
+        const halDiv = Math.max(0.35, outAlpha);
+
+        const r = Math.min(255, Math.max(0, Math.round(targetR + (34 * hal) / halDiv)));
+        const g = Math.min(255, Math.max(0, Math.round(targetG - (18 * hal) / halDiv)));
+        const b = Math.min(255, Math.max(0, Math.round(targetB - (42 * hal) / halDiv)));
+        const a = Math.min(255, Math.max(0, Math.round(outAlpha * 255)));
+
+        const p = rowOff + x * 4;
+        data[p] = r;
+        data[p + 1] = g;
+        data[p + 2] = b;
+        data[p + 3] = a;
+      }
+    }
+
+    ctx.putImageData(imgData, 0, 0);
+    return canvas.toDataURL("image/png");
+  }, [
+    effBurnFeather,
+    effBurnHalation,
+    effLeaderBurn,
+    effTailBurn,
+    geom.frameGap,
+    geom.frameH,
+    geom.frameW,
+    geom.pitch,
+    geom.rebateH,
+    geom.sidePad,
+    geom.stripH,
+    geom.stripW,
+    hasOpticalBurn,
+    isSlide,
+    rowCols,
+    surface,
+    validTailCol,
+  ]);
+
   // Match ComputedCutMarkings belonging to frames in this row (resilient to row-sliced or full-roll arrays)
   const rowCutMarkings = useMemo(() => {
     if (!cutMarkings || cutMarkings.length === 0) return [];
@@ -817,13 +1027,14 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
 
   // Normalized scale factor (`u = 1.0` for 135 35mm, `u ≈ 1.757` for 120 61.5mm)
   const splitUnit = geom.stripH / 35.0;
+  const sheetOffsetX = alignRight ? geom.fullStripW - geom.stripW : 0;
 
   return (
     <div
       className={`film-strip-outer ${magnified ? "strip-magnified" : ""} ${isTruncated ? "truncated" : ""}`}
       style={{
         width: `${stripWidthPct.toFixed(4)}%`,
-        alignSelf: maxCols === 1 ? "center" : undefined,
+        alignSelf: maxCols === 1 ? "center" : alignRight ? "flex-end" : undefined,
         transform: stripTiltDeg !== 0 ? `rotate(${stripTiltDeg.toFixed(3)}deg)` : undefined,
       }}
     >
@@ -835,12 +1046,17 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
           opacity: palette.baseOpacity,
           borderTop: `1px solid ${palette.topEdge}`,
           borderBottom: `1px solid ${palette.botEdge}`,
-          borderRight: isTruncated
-            ? `1px solid ${isSlide ? "rgba(255, 255, 255, 0.24)" : "rgba(255, 255, 255, 0.16)"}`
-            : undefined,
+          borderLeft:
+            isTruncated && alignRight
+              ? `1px solid ${isSlide ? "rgba(255, 255, 255, 0.24)" : "rgba(255, 255, 255, 0.16)"}`
+              : undefined,
+          borderRight:
+            isTruncated && !alignRight
+              ? `1px solid ${isSlide ? "rgba(255, 255, 255, 0.24)" : "rgba(255, 255, 255, 0.16)"}`
+              : undefined,
         }}
       >
-        {/* Physical film strip vector layer: subtle grain, punched sprockets, continuous edge markings & barcodes */}
+        {/* Physical film strip vector layer: subtle grain, edge markings, optical burn bleed, punched sprockets */}
         <svg
           className="film-strip-vector-layer"
           viewBox={`0 0 ${geom.stripW} ${geom.stripH}`}
@@ -860,7 +1076,7 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
             </filter>
           </defs>
 
-          {/* Procedural subtle film base grain */}
+          {/* 1. Procedural subtle film base grain */}
           <rect
             x={0}
             y={0}
@@ -871,35 +1087,7 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
             style={{ mixBlendMode: "overlay" }}
           />
 
-          {/* 35mm Physical Sprocket Cutouts (KS-1870: 1.98mm × 2.80mm, 4.75mm pitch = 8 / 14 per frame) */}
-          {!is120 &&
-            sprockets.map((sp) =>
-              [MM135_TOP_PERF_Y, MM135_BOT_PERF_Y].map((py, trackIdx) =>
-                preset.perf_style === "bh1866" ? (
-                  <path
-                    key={`${sp.idx}-${trackIdx}`}
-                    d={buildBh1866Path(sp.x, py, MM135_PERF_W, MM135_PERF_H)}
-                    fill={palette.cutoutColor}
-                    stroke={palette.perfRimColor}
-                    strokeWidth={0.14}
-                  />
-                ) : (
-                  <rect
-                    key={`${sp.idx}-${trackIdx}`}
-                    x={sp.x}
-                    y={py}
-                    width={MM135_PERF_W}
-                    height={MM135_PERF_H}
-                    rx={0.48}
-                    ry={0.48}
-                    fill={palette.cutoutColor}
-                    stroke={palette.perfRimColor}
-                    strokeWidth={0.14}
-                  />
-                ),
-              ),
-            )}
-
+          {/* 2. Rebate text, DX barcodes & color patches */}
           {/* ================================================================= */}
           {/* 35mm (135) ISO 1007 TOP OUTER MARGIN (y: 0.00 ~ 2.00mm)           */}
           {/* Clean frame index + film label/code only (NO color patches here). */}
@@ -917,7 +1105,7 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
               }}
             >
               {Array.from({ length: rowCols }, (_, col) => {
-                const globalIdx = rowIndex * maxCols + col;
+                const globalIdx = startSlotIndex + col;
                 const frame = frames[col];
                 const frameNum = frame?.frame_number || String(globalIdx + 1);
                 const fx = geom.sidePad + col * (geom.frameW + geom.frameGap);
@@ -1030,7 +1218,7 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
                 }}
               >
                 {Array.from({ length: rowCols }, (_, col) => {
-                  const globalIdx = rowIndex * maxCols + col;
+                  const globalIdx = startSlotIndex + col;
                   const frame = frames[col];
                   const frameNum = frame?.frame_number || String(globalIdx + 1);
                   const fx = geom.sidePad + col * (geom.frameW + geom.frameGap);
@@ -1283,7 +1471,7 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
               }}
             >
               {Array.from({ length: rowCols }, (_, col) => {
-                const frameIdx = rowIndex * maxCols + col;
+                const frameIdx = startSlotIndex + col;
                 const fx = geom.sidePad + col * geom.pitch;
                 const batchNum = String(41 + frameIdx);
                 const batchRightX = fx + geom.frameW - 2.2;
@@ -1362,7 +1550,7 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
               }}
             >
               {Array.from({ length: rowCols }, (_, col) => {
-                const globalIdx = rowIndex * maxCols + col;
+                const globalIdx = startSlotIndex + col;
                 const frame = frames[col];
                 const frameNum = frame?.frame_number || String(globalIdx + 1);
                 const fx = geom.sidePad + col * geom.pitch;
@@ -1406,9 +1594,85 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
               })}
             </g>
           )}
+
+          {/* 3. Optical Contact Print Leader / Tail Burn Bleed (naturally washes over rebate markings) */}
+          {burnOverlayUrl && (
+            <image
+              x={0}
+              y={0}
+              width={geom.stripW}
+              height={geom.stripH}
+              href={burnOverlayUrl}
+              preserveAspectRatio="none"
+            />
+          )}
+
+          {/* 4. 35mm Physical Sprocket Cutouts (KS-1870: 1.98mm × 2.80mm, 4.75mm pitch = 8 / 14 per frame) */}
+          {!is120 &&
+            sprockets.map((sp) =>
+              [MM135_TOP_PERF_Y, MM135_BOT_PERF_Y].map((py, trackIdx) => {
+                const localT = hasOpticalBurn
+                  ? evalBurnStrengthMm(
+                      sp.x + MM135_PERF_W * 0.5,
+                      py + MM135_PERF_H * 0.5,
+                      geom.stripW,
+                      geom.stripH,
+                      geom.frameW,
+                      geom.sidePad,
+                      geom.pitch,
+                      geom.frameGap,
+                      rowCols,
+                      effLeaderBurn,
+                      effTailBurn,
+                      validTailCol,
+                      effBurnFeather,
+                    )
+                  : 0;
+
+                let perfFillOpacity = 1;
+                let perfStroke = palette.perfRimColor;
+                if (!isSlide) {
+                  if (surface === "matte_paper") {
+                    if (localT > 0.05) {
+                      perfStroke = `rgba(105, 98, 90, ${(0.12 + localT * 0.14).toFixed(3)})`;
+                    }
+                  } else {
+                    perfFillOpacity = 1 - localT * 0.2;
+                    if (localT > 0.15) {
+                      perfStroke = `rgba(38, 34, 30, ${(localT * 0.28).toFixed(3)})`;
+                    }
+                  }
+                }
+
+                return preset.perf_style === "bh1866" ? (
+                  <path
+                    key={`${sp.idx}-${trackIdx}`}
+                    d={buildBh1866Path(sp.x, py, MM135_PERF_W, MM135_PERF_H)}
+                    fill={palette.cutoutColor}
+                    fillOpacity={perfFillOpacity}
+                    stroke={perfStroke}
+                    strokeWidth={0.14}
+                  />
+                ) : (
+                  <rect
+                    key={`${sp.idx}-${trackIdx}`}
+                    x={sp.x}
+                    y={py}
+                    width={MM135_PERF_W}
+                    height={MM135_PERF_H}
+                    rx={0.48}
+                    ry={0.48}
+                    fill={palette.cutoutColor}
+                    fillOpacity={perfFillOpacity}
+                    stroke={perfStroke}
+                    strokeWidth={0.14}
+                  />
+                );
+              }),
+            )}
         </svg>
 
-        {/* CAMERA FRAME GATES (exact physical mm coordinates inside strip) */}
+        {/* 5. CAMERA FRAME GATES (exact physical mm coordinates inside strip) */}
         <div
           className="frames-layer"
           style={{
@@ -1417,7 +1681,7 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
           }}
         >
           {Array.from({ length: rowCols }, (_, col) => {
-            const globalIdx = rowIndex * maxCols + col;
+            const globalIdx = startSlotIndex + col;
             const frame = frames[col];
             const fxMm = geom.sidePad + col * (geom.frameW + geom.frameGap);
             const leftPct = (fxMm / geom.stripW) * 100;
@@ -1758,11 +2022,12 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
 
                 const splitFontSize = 2.65 * u;
                 const estLabelW = label ? estimateTextWidthMm(label, splitFontSize * 0.84, 0.02) : 0;
+                const sheetSplitX = sheetOffsetX + splitX;
                 const flipLeft =
                   label.length > 0 &&
                   ((col === rowCols - 1 && rowCols >= 3 && label.length > 14) ||
-                    (splitX > geom.fullStripW * 0.72 &&
-                      splitX + 3.6 * u + estLabelW > geom.fullStripW));
+                    (sheetSplitX > geom.fullStripW * 0.72 &&
+                      sheetSplitX + 3.6 * u + estLabelW > geom.fullStripW));
                 // Keep top hook ALWAYS pointing right (`↱`) to indicate "FROM HERE ->" cleanly
                 const elbowPath = buildSplitElbowPath(topStartX, yTop, 1, seed, u);
                 const labelX = flipLeft ? splitX - 2.0 * u : splitX + 3.6 * u;
@@ -1855,8 +2120,9 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
 
               const tickFontSize = 2.45 * u;
               const estTickLabelW = label ? estimateTextWidthMm(label, tickFontSize * 0.84, 0.02) : 0;
+              const sheetCx = sheetOffsetX + cx;
               const tickFlipLeft =
-                label.length > 0 && cx + 1.85 * u + estTickLabelW > geom.fullStripW;
+                label.length > 0 && sheetCx + 1.85 * u + estTickLabelW > geom.fullStripW;
               const tickLabelX = tickFlipLeft ? cx - 1.85 * u : cx + 1.85 * u;
               const tickLabelY = -1.35 * u;
 

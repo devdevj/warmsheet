@@ -12,7 +12,8 @@ use crate::catalog::{
     StartupCatalogStatus, DEFAULT_CATALOG_PACKAGE_NAME,
 };
 use crate::exporter::{
-    export_contact_sheet_with_progress, render_catalog_thumbnail, ExportRequest, ExportResult,
+    detect_roll_burn_bleed as detect_roll_burn_bleed_impl, export_contact_sheet_with_progress,
+    render_catalog_thumbnail, ExportRequest, ExportResult, RollBurnDetection,
 };
 use crate::model::{FrameItem, WarmscanManifest, WsheetProject};
 use crate::presets::{all_presets, find_preset, load_custom_presets, save_custom_presets, FilmStockPreset};
@@ -454,6 +455,15 @@ pub async fn export_sheet_command(
     })
     .await
     .map_err(|e| format!("Export worker error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn detect_roll_burn_bleed(
+    project: WsheetProject,
+) -> Result<RollBurnDetection, String> {
+    tokio::task::spawn_blocking(move || detect_roll_burn_bleed_impl(&project))
+        .await
+        .map_err(|e| format!("Burn detection worker error: {e}"))
 }
 
 #[tauri::command]

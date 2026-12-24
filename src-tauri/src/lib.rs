@@ -366,6 +366,7 @@ pub fn run() {
             commands::relink_frame_command,
             commands::relink_folder_command,
             commands::export_sheet_command,
+            commands::detect_roll_burn_bleed,
             commands::get_receiver_status,
             commands::import_manifest_command,
             commands::get_startup_catalog_status,

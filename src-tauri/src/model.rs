@@ -56,51 +56,67 @@ impl FilmFormat {
                 cols: 6,
                 rows: 6,
                 target_frame_count: None,
+                cut_anchor: StripCutAnchor::Start,
             },
             FilmFormat::Format135Xpan => SheetLayout {
                 preset_id: "3x7".to_string(),
                 cols: 3,
                 rows: 7,
                 target_frame_count: None,
+                cut_anchor: StripCutAnchor::Start,
             },
             FilmFormat::Format120_6x45 => SheetLayout {
                 preset_id: "4x4".to_string(),
                 cols: 4,
                 rows: 4,
                 target_frame_count: None,
+                cut_anchor: StripCutAnchor::Start,
             },
             FilmFormat::Format120_6x6 => SheetLayout {
                 preset_id: "3x4".to_string(),
                 cols: 3,
                 rows: 4,
                 target_frame_count: None,
+                cut_anchor: StripCutAnchor::Start,
             },
             FilmFormat::Format120_6x7 => SheetLayout {
                 preset_id: "2x5".to_string(),
                 cols: 2,
                 rows: 5,
                 target_frame_count: None,
+                cut_anchor: StripCutAnchor::Start,
             },
             FilmFormat::Format120_6x9 => SheetLayout {
                 preset_id: "2x4".to_string(),
                 cols: 2,
                 rows: 4,
                 target_frame_count: None,
+                cut_anchor: StripCutAnchor::Start,
             },
             FilmFormat::Format120_6x12 => SheetLayout {
                 preset_id: "1x6".to_string(),
                 cols: 1,
                 rows: 6,
                 target_frame_count: None,
+                cut_anchor: StripCutAnchor::Start,
             },
             FilmFormat::Format120_6x17 => SheetLayout {
                 preset_id: "1x4".to_string(),
                 cols: 1,
                 rows: 4,
                 target_frame_count: None,
+                cut_anchor: StripCutAnchor::Start,
             },
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StripCutAnchor {
+    #[default]
+    Start,
+    End,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -110,6 +126,8 @@ pub struct SheetLayout {
     pub rows: usize,
     #[serde(default)]
     pub target_frame_count: Option<usize>,
+    #[serde(default)]
+    pub cut_anchor: StripCutAnchor,
 }
 
 impl SheetLayout {
@@ -140,19 +158,35 @@ impl SheetLayout {
             .max(1)
     }
 
-    pub fn row_cols_for(&self, row: usize, actual_frames: usize) -> usize {
+    pub fn row_range_for(&self, row: usize, actual_frames: usize) -> (usize, usize) {
         let cols = self.cols.max(1);
+        let total_slots = self.effective_slot_count(actual_frames);
         let total_rows = self.total_rows_for(actual_frames);
-        if row + 1 < total_rows {
-            cols
+        let rem = total_slots % cols;
+        if matches!(self.cut_anchor, StripCutAnchor::End) && rem > 0 {
+            if row == 0 {
+                (0, rem)
+            } else {
+                (rem + (row - 1) * cols, cols)
+            }
         } else {
-            let rem = self.effective_slot_count(actual_frames) % cols;
-            if rem == 0 {
+            let count = if row + 1 < total_rows || rem == 0 {
                 cols
             } else {
                 rem
-            }
+            };
+            (row * cols, count)
         }
+    }
+
+    pub fn row_align_right_for(&self, row: usize, actual_frames: usize) -> bool {
+        let cols = self.cols.max(1);
+        let rem = self.effective_slot_count(actual_frames) % cols;
+        matches!(self.cut_anchor, StripCutAnchor::End) && row == 0 && rem > 0
+    }
+
+    pub fn row_cols_for(&self, row: usize, actual_frames: usize) -> usize {
+        self.row_range_for(row, actual_frames).1
     }
 }
 
@@ -332,6 +366,23 @@ pub enum StripRenderMode {
     FilmBase,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BurnBleedMode {
+    #[default]
+    Auto,
+    Off,
+    Manual,
+}
+
+fn default_burn_feather() -> f32 {
+    0.09
+}
+
+fn default_burn_halation() -> f32 {
+    0.60
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SheetOptions {
     pub analog_feel: bool,
@@ -346,6 +397,16 @@ pub struct SheetOptions {
     pub surface: SheetSurface,
     #[serde(default)]
     pub strip_render_mode: StripRenderMode,
+    #[serde(default)]
+    pub burn_bleed_mode: BurnBleedMode,
+    #[serde(default)]
+    pub leader_burn_width: Option<f32>,
+    #[serde(default)]
+    pub tail_burn_width: Option<f32>,
+    #[serde(default = "default_burn_feather")]
+    pub burn_feather: f32,
+    #[serde(default = "default_burn_halation")]
+    pub burn_halation: f32,
 }
 
 impl Default for SheetOptions {
@@ -359,6 +420,11 @@ impl Default for SheetOptions {
             show_split_and_cut_marks: true,
             surface: SheetSurface::Darkroom,
             strip_render_mode: StripRenderMode::ContactPrint,
+            burn_bleed_mode: BurnBleedMode::Auto,
+            leader_burn_width: None,
+            tail_burn_width: None,
+            burn_feather: default_burn_feather(),
+            burn_halation: default_burn_halation(),
         }
     }
 }
@@ -1148,5 +1214,123 @@ mod tests {
                 lng: Some(126.2397),
             })
         );
+    }
+
+    #[test]
+    fn strip_cut_anchor_start_and_end_ranges_and_alignment() {
+        // 39 cuts, 6 cols with End anchor: Row 0 -> (0, 3) align_right=true, Rows 1..=6 -> 6 cuts each
+        let layout_6_end = SheetLayout {
+            preset_id: "6x6".into(),
+            cols: 6,
+            rows: 6,
+            target_frame_count: None,
+            cut_anchor: StripCutAnchor::End,
+        };
+        assert_eq!(layout_6_end.total_rows_for(39), 7);
+        assert_eq!(layout_6_end.row_range_for(0, 39), (0, 3));
+        assert_eq!(layout_6_end.row_cols_for(0, 39), 3);
+        assert!(layout_6_end.row_align_right_for(0, 39));
+        for row in 1..=6 {
+            assert_eq!(layout_6_end.row_range_for(row, 39), (3 + (row - 1) * 6, 6));
+            assert_eq!(layout_6_end.row_cols_for(row, 39), 6);
+            assert!(!layout_6_end.row_align_right_for(row, 39));
+        }
+        assert_eq!(layout_6_end.row_range_for(6, 39), (33, 6));
+
+        // 36 cuts, 6 cols with End anchor: rem == 0 -> all rows full 6 cuts, align_right=false
+        assert_eq!(layout_6_end.total_rows_for(36), 6);
+        for row in 0..6 {
+            assert_eq!(layout_6_end.row_range_for(row, 36), (row * 6, 6));
+            assert_eq!(layout_6_end.row_cols_for(row, 36), 6);
+            assert!(!layout_6_end.row_align_right_for(row, 36));
+        }
+
+        // 14 cuts, 5 cols with End anchor: Row 0 -> (0, 4) align_right=true, Row 1 -> (4, 5), Row 2 -> (9, 5)
+        let layout_5_end = SheetLayout {
+            preset_id: "5x7".into(),
+            cols: 5,
+            rows: 7,
+            target_frame_count: None,
+            cut_anchor: StripCutAnchor::End,
+        };
+        assert_eq!(layout_5_end.total_rows_for(14), 3);
+        assert_eq!(layout_5_end.row_range_for(0, 14), (0, 4));
+        assert!(layout_5_end.row_align_right_for(0, 14));
+        assert_eq!(layout_5_end.row_range_for(1, 14), (4, 5));
+        assert!(!layout_5_end.row_align_right_for(1, 14));
+        assert_eq!(layout_5_end.row_range_for(2, 14), (9, 5));
+        assert!(!layout_5_end.row_align_right_for(2, 14));
+
+        // Start anchor preserves existing left-aligned behavior
+        let layout_6_start = SheetLayout {
+            preset_id: "6x6".into(),
+            cols: 6,
+            rows: 6,
+            target_frame_count: None,
+            cut_anchor: StripCutAnchor::Start,
+        };
+        assert_eq!(layout_6_start.total_rows_for(39), 7);
+        for row in 0..6 {
+            assert_eq!(layout_6_start.row_range_for(row, 39), (row * 6, 6));
+            assert!(!layout_6_start.row_align_right_for(row, 39));
+        }
+        assert_eq!(layout_6_start.row_range_for(6, 39), (36, 3));
+        assert!(!layout_6_start.row_align_right_for(6, 39));
+
+        let layout_5_start = SheetLayout {
+            preset_id: "5x7".into(),
+            cols: 5,
+            rows: 7,
+            target_frame_count: None,
+            cut_anchor: StripCutAnchor::Start,
+        };
+        assert_eq!(layout_5_start.row_range_for(0, 14), (0, 5));
+        assert_eq!(layout_5_start.row_range_for(1, 14), (5, 5));
+        assert_eq!(layout_5_start.row_range_for(2, 14), (10, 4));
+        assert!(!layout_5_start.row_align_right_for(0, 14));
+        assert!(!layout_5_start.row_align_right_for(2, 14));
+    }
+
+    #[test]
+    fn legacy_wsheet_defaults_cut_anchor_and_burn_bleed_options() {
+        let mut project = WsheetProject::default();
+        let mut val = serde_json::to_value(&project).unwrap();
+        val.get_mut("layout")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("cut_anchor");
+        let opts = val.get_mut("options").unwrap().as_object_mut().unwrap();
+        opts.remove("burn_bleed_mode");
+        opts.remove("leader_burn_width");
+        opts.remove("tail_burn_width");
+        opts.remove("burn_feather");
+        opts.remove("burn_halation");
+
+        let legacy_json = serde_json::to_string(&val).unwrap();
+        let loaded: WsheetProject = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(loaded.layout.cut_anchor, StripCutAnchor::Start);
+        assert_eq!(loaded.options.burn_bleed_mode, BurnBleedMode::Auto);
+        assert_eq!(loaded.options.leader_burn_width, None);
+        assert_eq!(loaded.options.tail_burn_width, None);
+        assert!((loaded.options.burn_feather - 0.09).abs() < 1e-6);
+        assert!((loaded.options.burn_halation - 0.60).abs() < 1e-6);
+
+        // Full roundtrip with custom End anchor & Manual burn bleed settings
+        project.layout.cut_anchor = StripCutAnchor::End;
+        project.options.burn_bleed_mode = BurnBleedMode::Manual;
+        project.options.leader_burn_width = Some(0.45);
+        project.options.tail_burn_width = Some(0.30);
+        project.options.burn_feather = 0.14;
+        project.options.burn_halation = 0.75;
+
+        let rt_json = serde_json::to_string(&project).unwrap();
+        let rt: WsheetProject = serde_json::from_str(&rt_json).unwrap();
+        assert_eq!(rt.layout.cut_anchor, StripCutAnchor::End);
+        assert_eq!(rt.options.burn_bleed_mode, BurnBleedMode::Manual);
+        assert_eq!(rt.options.leader_burn_width, Some(0.45));
+        assert_eq!(rt.options.tail_burn_width, Some(0.30));
+        assert!((rt.options.burn_feather - 0.14).abs() < 1e-6);
+        assert!((rt.options.burn_halation - 0.75).abs() < 1e-6);
     }
 }
