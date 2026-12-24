@@ -466,11 +466,133 @@ pub fn db_path(library_dir: &Path) -> PathBuf {
     library_dir.join(CATALOG_DB_FILENAME)
 }
 
+#[cfg(target_os = "macos")]
+mod macos_finder_ext {
+    use std::ffi::c_void;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFURLHasHiddenExtensionKey: *const c_void;
+        static kCFBooleanTrue: *const c_void;
+
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: *const c_void,
+            buffer: *const u8,
+            buf_len: isize,
+            is_directory: u8,
+        ) -> *const c_void;
+
+        fn CFURLSetResourcePropertyForKey(
+            url: *const c_void,
+            key: *const c_void,
+            property_value: *const c_void,
+            error: *mut *const c_void,
+        ) -> u8;
+
+        #[cfg(test)]
+        fn CFURLCopyResourcePropertyForKey(
+            url: *const c_void,
+            key: *const c_void,
+            property_value_type_ref_ptr: *mut *const c_void,
+            error: *mut *const c_void,
+        ) -> u8;
+
+        #[cfg(test)]
+        fn CFBooleanGetValue(boolean: *const c_void) -> u8;
+
+        fn CFRelease(cf: *const c_void);
+    }
+
+    pub fn set_extension_hidden(path: &Path) {
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.is_empty() {
+            return;
+        }
+        unsafe {
+            let url = CFURLCreateFromFileSystemRepresentation(
+                std::ptr::null(),
+                bytes.as_ptr(),
+                bytes.len() as isize,
+                u8::from(path.is_dir()),
+            );
+            if url.is_null() {
+                return;
+            }
+            let mut err: *const c_void = std::ptr::null();
+            let _ok = CFURLSetResourcePropertyForKey(
+                url,
+                kCFURLHasHiddenExtensionKey,
+                kCFBooleanTrue,
+                &mut err,
+            );
+            if !err.is_null() {
+                CFRelease(err);
+            }
+            CFRelease(url);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_extension_hidden(path: &Path) -> Option<bool> {
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.is_empty() {
+            return None;
+        }
+        unsafe {
+            let url = CFURLCreateFromFileSystemRepresentation(
+                std::ptr::null(),
+                bytes.as_ptr(),
+                bytes.len() as isize,
+                u8::from(path.is_dir()),
+            );
+            if url.is_null() {
+                return None;
+            }
+            let mut value: *const c_void = std::ptr::null();
+            let mut err: *const c_void = std::ptr::null();
+            let ok = CFURLCopyResourcePropertyForKey(
+                url,
+                kCFURLHasHiddenExtensionKey,
+                &mut value,
+                &mut err,
+            );
+            let result = if ok != 0 && !value.is_null() {
+                let hidden = CFBooleanGetValue(value) != 0;
+                CFRelease(value);
+                Some(hidden)
+            } else {
+                None
+            };
+            if !err.is_null() {
+                CFRelease(err);
+            }
+            CFRelease(url);
+            result
+        }
+    }
+}
+
+/// Best-effort macOS Finder extension hiding for `.wcat` catalog packages via
+/// Foundation/CoreFoundation `NSURLHasHiddenExtensionKey` (`kCFURLHasHiddenExtensionKey`).
+/// No-op on non-macOS platforms and never fails catalog creation or opening.
+#[cfg(target_os = "macos")]
+pub fn hide_wcat_extension_on_macos(path: &Path) {
+    if is_wcat_package_path(path) && path.exists() {
+        macos_finder_ext::set_extension_hidden(path);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn hide_wcat_extension_on_macos(_path: &Path) {}
+
 pub fn ensure_library_structure(library_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(sheets_dir(library_dir))
         .map_err(|e| format!("Failed creating library sheets dir: {e}"))?;
     fs::create_dir_all(thumbs_dir(library_dir))
         .map_err(|e| format!("Failed creating library thumbs dir: {e}"))?;
+    hide_wcat_extension_on_macos(library_dir);
     let _conn = open_catalog_db(library_dir)?;
     Ok(())
 }
@@ -1199,6 +1321,7 @@ pub fn create_catalog_package_at(
     }
 
     ensure_library_structure(&target)?;
+    hide_wcat_extension_on_macos(&target);
     let canonical_target = fs::canonicalize(&target).unwrap_or(target);
     record_recent_library(app_config_dir, &canonical_target)?;
     let conn = open_catalog_db(&canonical_target)?;
@@ -2267,5 +2390,43 @@ mod tests {
         );
         assert!(!docs_root.join(DEFAULT_CATALOG_PACKAGE_NAME).exists());
         assert!(!docs_root.join(LEGACY_CATALOG_DIR_NAME).exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hide_wcat_extension_on_macos_sets_extension_hidden_flag_for_wcat_packages_only() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Direct call on a .wcat package with spaces & quotes in filename
+        let wcat_dir = tmp.path().join("My 'Summer' Roll 2026.wcat");
+        fs::create_dir_all(&wcat_dir).unwrap();
+        hide_wcat_extension_on_macos(&wcat_dir);
+        assert_eq!(
+            macos_finder_ext::is_extension_hidden(&wcat_dir),
+            Some(true),
+            "Expected kCFURLHasHiddenExtensionKey / NSURLHasHiddenExtensionKey to be true for .wcat package"
+        );
+
+        // 2. Non-.wcat directory must NOT be marked extension-hidden
+        let plain_dir = tmp.path().join("WarmSheet Library");
+        fs::create_dir_all(&plain_dir).unwrap();
+        hide_wcat_extension_on_macos(&plain_dir);
+        assert_ne!(macos_finder_ext::is_extension_hidden(&plain_dir), Some(true));
+
+        // 3. Non-existent .wcat path is safely ignored without creating directory
+        let missing_wcat = tmp.path().join("DoesNotExist.wcat");
+        hide_wcat_extension_on_macos(&missing_wcat);
+        assert!(!missing_wcat.exists());
+
+        // 4. create_catalog_package_at automatically hides .wcat extension on creation
+        let cfg_dir = tmp.path().join("cfg");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let (created_path, _) =
+            create_catalog_package_at(tmp.path(), "Archive 2026", &cfg_dir).unwrap();
+        assert_eq!(
+            macos_finder_ext::is_extension_hidden(&created_path),
+            Some(true),
+            "create_catalog_package_at should automatically hide .wcat extension on macOS"
+        );
     }
 }
