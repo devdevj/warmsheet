@@ -1,0 +1,54 @@
+name: Build WarmSheet Windows Artifact
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run Rust unit tests
+        working-directory: src-tauri
+        run: cargo test
+
+      - name: Build Tauri v2 Windows NSIS installer & standalone EXE
+        run: npx tauri build --bundles nsis
+
+      - name: Stage standalone EXE and NSIS installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
+          Copy-Item "src-tauri/target/release/warmsheet.exe" "dist-windows/WarmSheet-standalone.exe"
+          Copy-Item "src-tauri/target/release/bundle/nsis/*.exe" "dist-windows/"
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: warmsheet-windows-exe
+          path: dist-windows/*.exe
+          retention-days: 14
+          if-no-files-found: error

@@ -1,0 +1,1895 @@
+import React, { useMemo, useRef, useState } from "react";
+import { GripVertical, Link2Off } from "lucide-react";
+import { toAssetUrl } from "../api";
+import {
+  FORMAT_META,
+  MARKER_COLOR_HEX,
+  MARKER_COLOR_HEX_LIGHT_SURFACE,
+  type ColorPatchStyle,
+  type ComputedCutMarking,
+  type FilmFormat,
+  type FilmStockPreset,
+  type FrameCrop,
+  type FrameItem,
+  type SheetSurface,
+  type StripRenderMode,
+  type ToolMode,
+  hash32,
+  hashUnit,
+} from "../types";
+import { FrameMarkerSvg } from "./GreasePencilOverlay";
+
+// Authentic ISO 1007 / KS-1870 35mm (135) physical film dimensions in mm (matches exporter.rs 1:1)
+const MM135_FRAME_W = 36.0;
+const MM135_FRAME_H = 24.0;
+const MM135_FRAME_GAP = 2.0;
+const MM135_PITCH = 38.0;
+const MM135_XPAN_FRAME_W = 65.0;
+const MM135_XPAN_FRAME_GAP = 1.5;
+const MM135_XPAN_PITCH = 66.5; // 14 * 4.75mm — exact 14 sprockets per XPan frame
+const MM135_REBATE_H = 5.5;
+const MM135_STRIP_H = 35.0;
+const MM135_PERF_W = 1.98; // horizontal width along film travel (leaves 2.77mm web between holes)
+const MM135_PERF_H = 2.8; // vertical height (slim ~1:1.41 vertical rectangle matching KS-1870)
+const MM135_PERF_PITCH = 4.75; // 38.0 / 8 = 8 perfs (regular 135), 66.5 / 14 = 14 perfs (XPan)
+const MM135_TOP_OUTER_H = 2.0; // y: 0.00 ~ 2.00mm (clean top markings only — no color patches)
+const MM135_TOP_PERF_Y = MM135_TOP_OUTER_H; // y: 2.00 ~ 4.80mm (crisp 0.70mm inner rim before gate at 5.50mm)
+const MM135_BOT_PERF_Y = MM135_STRIP_H - MM135_TOP_OUTER_H - MM135_PERF_H; // y: 30.20 ~ 33.00mm (crisp 0.70mm inner rim after gate at 29.50mm)
+const MM135_BOT_OUTER_Y = MM135_STRIP_H - MM135_TOP_OUTER_H; // y: 33.00 ~ 35.00mm (bottom 5-slot layout)
+const MM135_TOP_TEXT_Y = 1.46;
+const MM135_BOT_TEXT_Y = MM135_BOT_OUTER_Y + 1.48; // 34.48mm
+const MM135_TEXT_SIZE = 1.28;
+
+// Authentic ISO 732 120 medium format slim physical dimensions in mm (matches exporter.rs 1:1)
+const MM120_FRAME_H = 56.0;
+const MM120_REBATE_H = 2.75; // top 2.75mm + 56.0mm frame + bottom 2.75mm = 61.5mm (~4.47% rebate)
+const MM120_STRIP_H = MM120_FRAME_H + MM120_REBATE_H * 2; // 61.5mm
+const MM120_FRAME_GAP = 3.8;
+const MM120_SIDE_PAD = 2.6;
+const MM120_TEXT_SIZE = 1.35; // ~rebateH * 0.49
+const MM120_TOP_TEXT_Y = 1.88; // centered cleanly in 0.00..2.75mm
+const MM120_BOT_TEXT_Y = 60.58; // centered cleanly in 58.75..61.50mm (mid 60.125mm)
+const MM120_BOT_MID_Y = 60.1;
+
+interface FilmStripProps {
+  rowIndex: number;
+  maxCols: number;
+  rowCols: number;
+  format: FilmFormat;
+  preset: FilmStockPreset;
+  frames: (FrameItem | undefined)[];
+  cutMarkings?: ComputedCutMarking[];
+  selectedFrameId: string | null;
+  toolMode: ToolMode;
+  loupeActive: boolean;
+  analogFeel: boolean;
+  showBlankRebateNumbers: boolean;
+  surface: SheetSurface;
+  stripRenderMode: StripRenderMode;
+  magnified: boolean;
+  onSelectFrame: (
+    frame: FrameItem,
+    gateRect: { left: number; top: number; width: number; height: number },
+  ) => void;
+  onFrameToolClick: (
+    frame: FrameItem,
+    relX: number,
+    relY: number,
+    clientX: number,
+    clientY: number,
+    gateRect: { left: number; top: number; width: number; height: number },
+  ) => void;
+  onUpdateFrameCrop: (frameId: string, crop: FrameCrop) => void;
+  onReorderFrames: (sourceIndex: number, targetIndex: number) => void;
+  onRelinkFrameClick: (frameId: string) => void;
+  onFrameContextMenu?: (
+    frame: FrameItem,
+    clientX: number,
+    clientY: number,
+    gateRect: { left: number; top: number; width: number; height: number },
+  ) => void;
+}
+
+function buildBh1866Path(x: number, y: number, w: number, h: number): string {
+  const inset = w * 0.22;
+  const bulge = w * 0.08;
+  return [
+    `M ${(x + inset).toFixed(3)} ${y.toFixed(3)}`,
+    `L ${(x + w - inset).toFixed(3)} ${y.toFixed(3)}`,
+    `C ${(x + w + bulge).toFixed(3)} ${(y + h * 0.22).toFixed(3)}, ${(x + w + bulge).toFixed(3)} ${(y + h * 0.78).toFixed(3)}, ${(x + w - inset).toFixed(3)} ${(y + h).toFixed(3)}`,
+    `L ${(x + inset).toFixed(3)} ${(y + h).toFixed(3)}`,
+    `C ${(x - bulge).toFixed(3)} ${(y + h * 0.78).toFixed(3)}, ${(x - bulge).toFixed(3)} ${(y + h * 0.22).toFixed(3)}, ${(x + inset).toFixed(3)} ${y.toFixed(3)}`,
+    "Z",
+  ].join(" ");
+}
+
+function hashString32(input: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return hash32(h);
+}
+
+function estimateTextWidthMm(text: string, fontSize: number, spacingRatio: number): number {
+  if (!text) return 0;
+  const charW = fontSize * 0.62;
+  const extra = Math.max(0, text.length - 1) * fontSize * spacingRatio;
+  return text.length * charW + extra;
+}
+
+/**
+ * Deterministic hand-drawn organic grease-pencil vertical split polyline matching exporter.rs 1:1.
+ */
+function buildSplitVerticalPath(
+  splitX: number,
+  yTop: number,
+  yBot: number,
+  seed: number,
+  u: number,
+  dxOffset = 0,
+  seedOffset = 0,
+): string {
+  const steps = 12;
+  const pts: string[] = [];
+  for (let step = 0; step <= steps; step++) {
+    const t = step / steps;
+    const y = yTop + (yBot - yTop) * t;
+    const jitterX = (hashUnit(seed + seedOffset + step * 53) - 0.5) * 0.36 * u;
+    const x = splitX + dxOffset + jitterX;
+    pts.push(`${step === 0 ? "M" : "L"} ${x.toFixed(3)} ${y.toFixed(3)}`);
+  }
+  return pts.join(" ");
+}
+
+/**
+ * Renders Option B handwritten marking text (Kalam Regular + subtle per-char baseline jitter,
+ * with crisp monospace `·` and `→` symbols matching `exporter.rs` 1:1).
+ */
+function renderHandMarkingTspans(text: string, seed: number, u: number): React.ReactNode {
+  const chars = Array.from(text);
+  let prevOff = 0;
+  return chars.map((ch, idx) => {
+    const isSym = ch === "·" || ch === "→";
+    const targetOff = (hashUnit(seed + idx * 97) - 0.5) * 0.2 * u;
+    const dy = targetOff - prevOff;
+    prevOff = targetOff;
+    return (
+      <tspan
+        key={idx}
+        dy={Math.abs(dy) > 0.001 ? dy.toFixed(3) : undefined}
+        style={
+          isSym
+            ? { fontFamily: "var(--font-mono)", fontSize: "0.84em", fontWeight: 500 }
+            : undefined
+        }
+      >
+        {ch}
+      </tspan>
+    );
+  });
+}
+
+/**
+ * Short hand-drawn horizontal elbow (`↱`) in the top outer gutter of a split marker.
+ */
+function buildSplitElbowPath(
+  startX: number,
+  yTop: number,
+  dir: 1 | -1,
+  seed: number,
+  u: number,
+): string {
+  const midX = startX + dir * 1.5 * u;
+  const midY = yTop + (hashUnit(seed + 701) - 0.5) * 0.28 * u;
+  const endX = startX + dir * 3.0 * u;
+  const endY = yTop + (hashUnit(seed + 733) - 0.5) * 0.32 * u;
+  return `M ${startX.toFixed(3)} ${yTop.toFixed(3)} Q ${midX.toFixed(3)} ${midY.toFixed(3)} ${endX.toFixed(3)} ${endY.toFixed(3)}`;
+}
+
+/**
+ * Organic vertical single-cut exception tick descending from the top outer gutter
+ * cleanly into the upper sprocket hole (35mm) or top slim rebate (120) without touching photo gates.
+ */
+function buildSingleCutTickPath(
+  cx: number,
+  y1: number,
+  y2: number,
+  seed: number,
+  u: number,
+  dxOffset = 0,
+  seedOffset = 0,
+): { d: string; tipX: number } {
+  const steps = 7;
+  const pts: string[] = [];
+  let tipX = cx + dxOffset;
+  for (let step = 0; step <= steps; step++) {
+    const t = step / steps;
+    const y = y1 + (y2 - y1) * t;
+    const jitterX = (hashUnit(seed + seedOffset + step * 37) - 0.5) * 0.26 * u;
+    const x = cx + dxOffset + jitterX;
+    if (step === steps) tipX = x;
+    pts.push(`${step === 0 ? "M" : "L"} ${x.toFixed(3)} ${y.toFixed(3)}`);
+  }
+  return { d: pts.join(" "), tipX };
+}
+
+/**
+ * Organic hand-drawn downward V arrowhead (`∨`) at the lower tip of a single-cut tick.
+ */
+function buildTickArrowheadPath(
+  tipX: number,
+  tipY: number,
+  seed: number,
+  wingDx: number,
+  wingDy: number,
+  dxOffset = 0,
+): string {
+  const lx = tipX - wingDx + dxOffset + (hashUnit(seed + 409) - 0.5) * wingDx * 0.14;
+  const ly = tipY - wingDy + (hashUnit(seed + 419) - 0.5) * wingDy * 0.12;
+  const rx = tipX + wingDx + dxOffset + (hashUnit(seed + 431) - 0.5) * wingDx * 0.14;
+  const ry = tipY - wingDy + (hashUnit(seed + 439) - 0.5) * wingDy * 0.12;
+  const tx = tipX + dxOffset;
+  const c1x = (lx + tx) * 0.5 + wingDx * 0.05;
+  const c1y = (ly + tipY) * 0.5 + wingDy * 0.06;
+  const c2x = (rx + tx) * 0.5 - wingDx * 0.05;
+  const c2y = (ry + tipY) * 0.5 + wingDy * 0.06;
+  return `M ${lx.toFixed(3)} ${ly.toFixed(3)} Q ${c1x.toFixed(3)} ${c1y.toFixed(3)} ${tx.toFixed(3)} ${tipY.toFixed(3)} Q ${c2x.toFixed(3)} ${c2y.toFixed(3)} ${rx.toFixed(3)} ${ry.toFixed(3)}`;
+}
+
+/**
+ * Authentic unified comb-block ISO 1007 DX film edge barcode spanning y: 33.24..34.74mm.
+ * Features M-shape 2-notch anchor blocks at start/end and rhythmic full/half comb teeth
+ * linked occasionally by subtle top spine connectors.
+ */
+function computeDx135CombBlocks(
+  x0: number,
+  x1: number,
+  seed: number,
+): Array<{ x: number; y: number; w: number; h: number }> {
+  const span = x1 - x0;
+  if (span < 1.8) return [];
+
+  const topY = 33.24;
+  const fullH = 1.5;
+  const headH = 0.52;
+  const halfH = 0.72;
+  const rects: Array<{ x: number; y: number; w: number; h: number }> = [];
+
+  const pushAnchorM = (ax: number) => {
+    // Top bridge bar
+    rects.push({ x: ax, y: topY, w: 1.65, h: headH });
+    // 3 vertical legs leaving 2 notches at bottom
+    rects.push({ x: ax, y: topY, w: 0.35, h: fullH });
+    rects.push({ x: ax + 0.65, y: topY, w: 0.35, h: fullH });
+    rects.push({ x: ax + 1.3, y: topY, w: 0.35, h: fullH });
+  };
+
+  // Start M-shape 2-notch anchor block (x0 .. x0 + 1.65)
+  pushAnchorM(x0);
+
+  const hasEndAnchor = span >= 4.2;
+  const innerStart = x0 + 1.65 + 0.38;
+  const innerEnd = hasEndAnchor ? x1 - 1.65 - 0.36 : x1;
+
+  // Middle rhythmic comb teeth
+  const fullWidths = [0.36, 0.56, 0.82];
+  const halfWidths = [0.34, 0.52];
+  const gaps = [0.26, 0.36, 0.48];
+  let cx = innerStart;
+  let prevEnd: number | null = null;
+  let idx = 0;
+
+  while (cx + 0.34 <= innerEnd && idx < 128) {
+    const bits = hash32((seed + idx * 73) | 0);
+    const isFull = (bits & 1) === 1;
+    const bw = isFull
+      ? fullWidths[(bits >>> 1) % 3]
+      : halfWidths[(bits >>> 1) & 1];
+    const bh = isFull ? fullH : halfH;
+    const gap = gaps[(bits >>> 3) % 3];
+
+    if (cx + bw <= innerEnd) {
+      if (prevEnd !== null && ((bits >>> 5) & 3) === 0) {
+        const connW = cx - prevEnd;
+        if (connW > 0.01) {
+          rects.push({ x: prevEnd, y: topY, w: connW, h: 0.36 });
+        }
+      }
+      rects.push({ x: cx, y: topY, w: bw, h: bh });
+      prevEnd = cx + bw;
+      cx += bw + gap;
+    } else {
+      break;
+    }
+    idx++;
+  }
+
+  // End M-shape 2-notch anchor block (x1 - 1.65 .. x1)
+  if (hasEndAnchor) {
+    pushAnchorM(x1 - 1.65);
+  }
+
+  return rects;
+}
+
+/**
+ * Distinct uniform-height fine cinema USS-128 Keykode barcode.
+ */
+function computeKeykodeUss128Bars(
+  x: number,
+  width: number,
+  seed: number,
+): Array<{ x: number; w: number }> {
+  if (width <= 2.0) return [];
+  const bars: Array<{ x: number; w: number }> = [];
+  const m = 0.19;
+  const xEnd = x + width;
+  let cx = x;
+
+  // Start guard
+  const startPattern: Array<[number, number]> = [
+    [2 * m, 1 * m],
+    [1 * m, 1 * m],
+    [2 * m, 1.5 * m],
+  ];
+  for (const [bw, gap] of startPattern) {
+    if (cx + bw > xEnd) break;
+    bars.push({ x: cx, w: bw });
+    cx += bw + gap;
+  }
+
+  // Deterministic fine body modules
+  let i = 0;
+  while (cx + 2 * m < xEnd - 6.5 * m && i < 128) {
+    const bits = hash32((seed + i * 97) | 0);
+    const barMult = (bits % 3) + 1; // 1x, 2x, 3x
+    const gapMult = ((bits >>> 3) % 3) + 1;
+    const bw = barMult * m;
+    if (cx + bw <= xEnd - 6.0 * m) {
+      bars.push({ x: cx, w: bw });
+    }
+    cx += bw + gapMult * m;
+    i++;
+  }
+
+  // Stop guard
+  const stopStart = Math.max(cx, xEnd - 5.5 * m);
+  let sx = stopStart;
+  const stopPattern: Array<[number, number]> = [
+    [2 * m, 1 * m],
+    [1 * m, 1 * m],
+    [2 * m, 0],
+  ];
+  for (const [bw, gap] of stopPattern) {
+    const clampedW = Math.min(bw, xEnd - sx);
+    if (clampedW > 0.05) {
+      bars.push({ x: sx, w: clampedW });
+      sx += bw + gap;
+    }
+  }
+
+  return bars;
+}
+
+function renderForwardTriangle(
+  x: number,
+  cy: number,
+  w = 0.76,
+  h = 0.76,
+  opacity?: number,
+): React.ReactNode {
+  const halfH = h * 0.5;
+  return (
+    <polygon
+      points={`${x.toFixed(3)},${(cy - halfH).toFixed(3)} ${(x + w).toFixed(3)},${cy.toFixed(3)} ${x.toFixed(3)},${(cy + halfH).toFixed(3)}`}
+      fillOpacity={opacity}
+    />
+  );
+}
+
+/**
+ * Hollow outline pen-nib arrow for E-6 slide half-frame indicators (Slot 3: x0..x0+2.30, cy=34.00).
+ */
+function renderSlideNibArrow(
+  x0: number,
+  color: string,
+  opacity: number,
+): React.ReactNode {
+  const xBody = x0 + 1.25;
+  const xTip = x0 + 2.3;
+  const d = `M ${x0.toFixed(3)} 33.58 L ${xBody.toFixed(3)} 33.58 L ${xTip.toFixed(3)} 34.00 L ${xBody.toFixed(3)} 34.42 L ${x0.toFixed(3)} 34.42 Z`;
+  return (
+    <path
+      d={d}
+      fill="none"
+      stroke={color}
+      strokeWidth={0.16}
+      strokeLinejoin="miter"
+      strokeOpacity={opacity}
+    />
+  );
+}
+
+/**
+ * Manufacturer color calibration patch in 135 Bottom Outer Margin Slot 5 (fx+32.6..fx+35.6, cy=34.00).
+ * Rendered outside the monochrome glow filter so authentic chroma stays crisp.
+ */
+function renderColorPatch(
+  style: ColorPatchStyle,
+  fx: number,
+  useContactPrint: boolean,
+  isSlide: boolean,
+): React.ReactNode {
+  if (style === "none") return null;
+
+  if (style === "kodak_rgb_dots") {
+    const colors = useContactPrint
+      ? ["#8C7C72", "#7B857D", "#78808C"]
+      : ["#D94A38", "#4CAF62", "#4B8BE0"];
+    const opacity = useContactPrint ? 0.66 : isSlide ? 0.82 : 0.86;
+    const r = 0.36;
+    const pitch = 1.04;
+    const startX = fx + 32.7; // spans 32.70..35.50mm
+    return (
+      <g fillOpacity={opacity}>
+        {colors.map((fill, i) => (
+          <circle key={i} cx={startX + r + i * pitch} cy={34.0} r={r} fill={fill} />
+        ))}
+      </g>
+    );
+  }
+
+  if (style === "fuji_color_blocks") {
+    const colors = useContactPrint
+      ? ["#758486", "#8A7A83", "#8C8877", "#79867D"]
+      : ["#32B8C6", "#D45598", "#E0C341", "#48B86A"];
+    const opacity = useContactPrint ? 0.66 : isSlide ? 0.82 : 0.86;
+    const bw = 0.58;
+    const bh = 0.8;
+    const gap = 0.18;
+    const startX = fx + 32.67; // spans 32.67..35.53mm
+    return (
+      <g fillOpacity={opacity}>
+        {colors.map((fill, i) => (
+          <rect
+            key={i}
+            x={startX + i * (bw + gap)}
+            y={33.6}
+            width={bw}
+            height={bh}
+            rx={0.07}
+            ry={0.07}
+            fill={fill}
+          />
+        ))}
+      </g>
+    );
+  }
+
+  // cinema_control_bars: 5 thin calibration bars (R / G / B / Amber / Cyan)
+  const colors = useContactPrint
+    ? ["#8C7C72", "#7B857D", "#78808C", "#8E8473", "#758486"]
+    : ["#D94A38", "#4CAF62", "#4B8BE0", "#E5A83B", "#32B8C6"];
+  const opacity = useContactPrint ? 0.64 : isSlide ? 0.82 : 0.84;
+  const bw = 0.44;
+  const bh = 0.96;
+  const gap = 0.16;
+  const startX = fx + 32.68; // spans 32.68..35.52mm
+  return (
+    <g fillOpacity={opacity}>
+      {colors.map((fill, i) => (
+        <rect
+          key={i}
+          x={startX + i * (bw + gap)}
+          y={33.52}
+          width={bw}
+          height={bh}
+          rx={0.05}
+          ry={0.05}
+          fill={fill}
+        />
+      ))}
+    </g>
+  );
+}
+
+/**
+ * Exact 1:1 cover-fit + zoom + clamped pan calculation matching Rust `exporter::compute_crop_rect`.
+ */
+function computeFrameImageStyle(
+  frame: FrameItem,
+  gateAspect: number,
+): {
+  widthPct: number;
+  heightPct: number;
+  transform: string;
+  maxShiftGateX: number;
+  maxShiftGateY: number;
+} {
+  const srcAspect =
+    frame.width > 0 && frame.height > 0 ? frame.width / frame.height : gateAspect;
+  const coverRatioX = Math.max(1, srcAspect / gateAspect);
+  const coverRatioY = Math.max(1, gateAspect / srcAspect);
+  const z = Math.min(2.0, Math.max(1.0, frame.crop.zoom));
+
+  const maxShiftGateX = (coverRatioX * z - 1) * 0.5;
+  const maxShiftGateY = (coverRatioY * z - 1) * 0.5;
+
+  const normDx = Math.max(-0.5, Math.min(0.5, frame.crop.dx)) * 2.0;
+  const normDy = Math.max(-0.5, Math.min(0.5, frame.crop.dy)) * 2.0;
+
+  const txPct = coverRatioX > 0 ? ((normDx * maxShiftGateX) / coverRatioX) * 100 : 0;
+  const tyPct = coverRatioY > 0 ? ((normDy * maxShiftGateY) / coverRatioY) * 100 : 0;
+
+  return {
+    widthPct: coverRatioX * 100,
+    heightPct: coverRatioY * 100,
+    transform: `translate(${(-50 + txPct).toFixed(4)}%, ${(-50 + tyPct).toFixed(4)}%) scale(${z.toFixed(4)})`,
+    maxShiftGateX,
+    maxShiftGateY,
+  };
+}
+
+export const FilmStrip: React.FC<FilmStripProps> = ({
+  rowIndex,
+  maxCols,
+  rowCols,
+  format,
+  preset,
+  frames,
+  cutMarkings,
+  selectedFrameId,
+  toolMode,
+  loupeActive,
+  analogFeel,
+  showBlankRebateNumbers,
+  surface,
+  stripRenderMode,
+  magnified,
+  onSelectFrame,
+  onFrameToolClick,
+  onUpdateFrameCrop,
+  onReorderFrames,
+  onRelinkFrameClick,
+  onFrameContextMenu,
+}) => {
+  const fmtMeta = FORMAT_META[format];
+  const is120 = fmtMeta.is120;
+  const isXpan = format === "135_xpan";
+  const isSlide = preset.category === "color_positive";
+  const isLightSurface = isSlide || surface === "matte_paper";
+  const useContactPrint = !isSlide && stripRenderMode === "contact_print";
+
+  const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
+  const panStateRef = useRef<{
+    frameId: string;
+    startX: number;
+    startY: number;
+    origDx: number;
+    origDy: number;
+    zoom: number;
+    rectW: number;
+    rectH: number;
+    maxShiftGateX: number;
+    maxShiftGateY: number;
+    moved: boolean;
+  } | null>(null);
+
+  const isTruncated = rowCols < maxCols;
+
+  // Strip physical coordinate space in exact mm for both 135 (ISO 1007 / XPan) and 120 (ISO 732)
+  const geom = useMemo(() => {
+    if (!is120) {
+      const frameW = isXpan ? MM135_XPAN_FRAME_W : MM135_FRAME_W;
+      const frameGap = isXpan ? MM135_XPAN_FRAME_GAP : MM135_FRAME_GAP;
+      const pitch = isXpan ? MM135_XPAN_PITCH : MM135_PITCH;
+      const fullStripW = maxCols * pitch;
+      const stripW = rowCols * pitch;
+      const stripH = MM135_STRIP_H;
+      return {
+        fullStripW,
+        stripW,
+        stripH,
+        rebateH: MM135_REBATE_H,
+        frameW,
+        frameH: MM135_FRAME_H,
+        frameGap,
+        sidePad: frameGap * 0.5,
+        pitch,
+        textSize: MM135_TEXT_SIZE,
+        topTextY: MM135_TOP_TEXT_Y,
+        botTextY: MM135_BOT_TEXT_Y,
+      };
+    }
+    const frameH = MM120_FRAME_H;
+    const frameW = MM120_FRAME_H * fmtMeta.aspect;
+    const rebateH = MM120_REBATE_H;
+    const stripH = MM120_STRIP_H;
+    const frameGap = MM120_FRAME_GAP;
+    const sidePad = MM120_SIDE_PAD;
+    const stripW = sidePad * 2 + rowCols * frameW + Math.max(0, rowCols - 1) * frameGap;
+    const fullStripW =
+      maxCols === 1
+        ? Math.max(stripW, 173.2)
+        : sidePad * 2 + maxCols * frameW + Math.max(0, maxCols - 1) * frameGap;
+    return {
+      fullStripW,
+      stripW,
+      stripH,
+      rebateH,
+      frameW,
+      frameH,
+      frameGap,
+      sidePad,
+      pitch: frameW + frameGap,
+      textSize: MM120_TEXT_SIZE,
+      topTextY: MM120_TOP_TEXT_Y,
+      botTextY: MM120_BOT_TEXT_Y,
+    };
+  }, [fmtMeta.aspect, is120, isXpan, maxCols, rowCols]);
+
+  // Deterministic subtle analog strip tilt (0.10°..0.28°) matching exporter.rs
+  const stripTiltDeg = useMemo(() => {
+    if (!analogFeel) return 0;
+    const mag = 0.1 + hashUnit(1009 + rowIndex * 37) * 0.18;
+    return rowIndex % 2 === 0 ? mag : -mag;
+  }, [analogFeel, rowIndex]);
+
+  // Palette matching Rust exporter 1:1
+  const palette = useMemo(() => {
+    const cutoutColor = isSlide
+      ? "#F4F2EC"
+      : surface === "matte_paper"
+        ? "#ECE8DE"
+        : "#09090B";
+
+    const perfRimColor = isSlide
+      ? "rgba(0, 0, 0, 0.22)"
+      : "rgba(255, 255, 255, 0.14)";
+
+    if (isSlide) {
+      return {
+        baseColor: "#08080A",
+        baseOpacity: 1,
+        textColor: preset.text_color,
+        glowColor: preset.glow_color,
+        glowStrength: preset.glow_strength,
+        textOpacity: 0.92,
+        barcodeOpacity: 0.78,
+        cutoutColor,
+        perfRimColor,
+        topEdge: "rgba(255, 255, 255, 0.08)",
+        botEdge: "rgba(255, 255, 255, 0.05)",
+      };
+    }
+
+    if (useContactPrint) {
+      const isColorNeg = preset.category === "color_negative";
+      return {
+        baseColor: "#111114",
+        baseOpacity: 1,
+        textColor: isColorNeg ? "#BAB0A2" : "#B8BCC4",
+        glowColor: isColorNeg ? "#CCBA9E" : "#D4D8E0",
+        glowStrength: isColorNeg ? 0.24 : 0.2,
+        textOpacity: 0.78,
+        barcodeOpacity: 0.58,
+        cutoutColor,
+        perfRimColor,
+        topEdge: "rgba(255, 255, 255, 0.10)",
+        botEdge: "rgba(255, 255, 255, 0.06)",
+      };
+    }
+
+    return {
+      baseColor: preset.base_color,
+      baseOpacity: preset.base_clear_pet ? 0.9 : 1,
+      textColor: preset.text_color,
+      glowColor: preset.glow_color,
+      glowStrength: preset.glow_strength,
+      textOpacity: 0.91,
+      barcodeOpacity: 0.75,
+      cutoutColor,
+      perfRimColor,
+      topEdge: "rgba(255, 255, 255, 0.08)",
+      botEdge: "rgba(0, 0, 0, 0.5)",
+    };
+  }, [isSlide, preset, surface, useContactPrint]);
+
+  const showMarkings = !preset.blank_rebate || showBlankRebateNumbers;
+  const effectiveLabel = preset.blank_rebate
+    ? preset.fallback_label ?? ""
+    : preset.rebate_label;
+  const colorPatchStyle: ColorPatchStyle = preset.color_patch_style ?? "none";
+  const presetSeedBase = useMemo(() => hashString32(preset.id), [preset.id]);
+
+  // Sprocket coordinates for 135 (exact 8 perfs/frame for regular 135, 14 perfs/frame for XPan)
+  const sprockets = useMemo(() => {
+    if (is120) return [];
+    const total = rowCols * (isXpan ? 14 : 8);
+    const list: Array<{ x: number; idx: number }> = [];
+    for (let i = 0; i < total; i++) {
+      const cx = (i + 0.5) * MM135_PERF_PITCH;
+      list.push({ x: cx - MM135_PERF_W * 0.5, idx: i });
+    }
+    return list;
+  }, [is120, isXpan, rowCols]);
+
+  const rebateTypography = useMemo(() => {
+    switch (preset.font_style) {
+      case "fuji_slim_sans":
+        return {
+          fontFamily: "var(--font-ui)",
+          fontWeight: 500,
+          letterSpacing: "0.14em",
+          spacingRatio: 0.14,
+        };
+      case "ilford_bold_sans":
+        return {
+          fontFamily: "var(--font-ui)",
+          fontWeight: 800,
+          letterSpacing: "0.06em",
+          spacingRatio: 0.06,
+        };
+      case "cinema_keykode":
+        return {
+          fontFamily: "var(--font-mono)",
+          fontWeight: 600,
+          letterSpacing: "0.05em",
+          spacingRatio: 0.05,
+        };
+      case "clean_mono":
+        return {
+          fontFamily: "var(--font-mono)",
+          fontWeight: 500,
+          letterSpacing: "0.08em",
+          spacingRatio: 0.08,
+        };
+      case "kodak_gothic":
+      default:
+        return {
+          fontFamily: "var(--font-ui)",
+          fontWeight: 700,
+          letterSpacing: "0.09em",
+          spacingRatio: 0.09,
+        };
+    }
+  }, [preset.font_style]);
+
+  const rebateFontFamily = rebateTypography.fontFamily;
+  const rebateFontWeight = rebateTypography.fontWeight;
+  const rebateLetterSpacing = rebateTypography.letterSpacing;
+  const frameIndexFontWeight = preset.bold_frame_indices ? 800 : rebateFontWeight;
+
+  const glowFilterId = `ws-rebate-glow-${rowIndex}`;
+  const grainFilterId = `ws-strip-grain-${rowIndex}`;
+
+  const stripWidthPct = (geom.stripW / Math.max(1, geom.fullStripW)) * 100;
+
+  // Match ComputedCutMarkings belonging to frames in this row (resilient to row-sliced or full-roll arrays)
+  const rowCutMarkings = useMemo(() => {
+    if (!cutMarkings || cutMarkings.length === 0) return [];
+    const byFrameId = new Map<string, ComputedCutMarking>();
+    for (const m of cutMarkings) {
+      if (!byFrameId.has(m.frameId)) {
+        byFrameId.set(m.frameId, m);
+      }
+    }
+    const matched: Array<{ col: number; marking: ComputedCutMarking }> = [];
+    for (let col = 0; col < rowCols; col++) {
+      const frame = frames[col];
+      if (!frame) continue;
+      const m = byFrameId.get(frame.id);
+      if (m) {
+        matched.push({ col, marking: m });
+      }
+    }
+    return matched;
+  }, [cutMarkings, frames, rowCols]);
+
+  // Normalized scale factor (`u = 1.0` for 135 35mm, `u ≈ 1.757` for 120 61.5mm)
+  const splitUnit = geom.stripH / 35.0;
+
+  return (
+    <div
+      className={`film-strip-outer ${magnified ? "strip-magnified" : ""} ${isTruncated ? "truncated" : ""}`}
+      style={{
+        width: `${stripWidthPct.toFixed(4)}%`,
+        alignSelf: maxCols === 1 ? "center" : undefined,
+        transform: stripTiltDeg !== 0 ? `rotate(${stripTiltDeg.toFixed(3)}deg)` : undefined,
+      }}
+    >
+      <div
+        className="film-strip-body"
+        style={{
+          aspectRatio: `${geom.stripW} / ${geom.stripH}`,
+          backgroundColor: palette.baseColor,
+          opacity: palette.baseOpacity,
+          borderTop: `1px solid ${palette.topEdge}`,
+          borderBottom: `1px solid ${palette.botEdge}`,
+          borderRight: isTruncated
+            ? `1px solid ${isSlide ? "rgba(255, 255, 255, 0.24)" : "rgba(255, 255, 255, 0.16)"}`
+            : undefined,
+        }}
+      >
+        {/* Physical film strip vector layer: subtle grain, punched sprockets, continuous edge markings & barcodes */}
+        <svg
+          className="film-strip-vector-layer"
+          viewBox={`0 0 ${geom.stripW} ${geom.stripH}`}
+          preserveAspectRatio="none"
+          aria-hidden="true"
+        >
+          <defs>
+            <filter id={grainFilterId}>
+              <feTurbulence
+                type="fractalNoise"
+                baseFrequency="0.85"
+                numOctaves="2"
+                seed={rowIndex * 17 + 5}
+                stitchTiles="stitch"
+              />
+              <feColorMatrix type="saturate" values="0" />
+            </filter>
+            {palette.glowStrength > 0.05 && (
+              <filter id={glowFilterId} x="-5%" y="-100%" width="110%" height="300%">
+                <feGaussianBlur
+                  stdDeviation={(palette.glowStrength * (is120 ? 0.34 : 0.3)).toFixed(3)}
+                  result="blur"
+                />
+                <feMerge>
+                  <feMergeNode in="blur" />
+                  <feMergeNode in="SourceGraphic" />
+                </feMerge>
+              </filter>
+            )}
+          </defs>
+
+          {/* Procedural subtle film base grain */}
+          <rect
+            x={0}
+            y={0}
+            width={geom.stripW}
+            height={geom.stripH}
+            filter={`url(#${grainFilterId})`}
+            opacity={isSlide ? 0.08 : useContactPrint ? 0.12 : 0.14}
+            style={{ mixBlendMode: "overlay" }}
+          />
+
+          {/* 35mm Physical Sprocket Cutouts (KS-1870: 1.98mm × 2.80mm, 4.75mm pitch = 8 / 14 per frame) */}
+          {!is120 &&
+            sprockets.map((sp) =>
+              [MM135_TOP_PERF_Y, MM135_BOT_PERF_Y].map((py, trackIdx) =>
+                preset.perf_style === "bh1866" ? (
+                  <path
+                    key={`${sp.idx}-${trackIdx}`}
+                    d={buildBh1866Path(sp.x, py, MM135_PERF_W, MM135_PERF_H)}
+                    fill={palette.cutoutColor}
+                    stroke={palette.perfRimColor}
+                    strokeWidth={0.14}
+                  />
+                ) : (
+                  <rect
+                    key={`${sp.idx}-${trackIdx}`}
+                    x={sp.x}
+                    y={py}
+                    width={MM135_PERF_W}
+                    height={MM135_PERF_H}
+                    rx={0.48}
+                    ry={0.48}
+                    fill={palette.cutoutColor}
+                    stroke={palette.perfRimColor}
+                    strokeWidth={0.14}
+                  />
+                ),
+              ),
+            )}
+
+          {/* ================================================================= */}
+          {/* 35mm (135) ISO 1007 TOP OUTER MARGIN (y: 0.00 ~ 2.00mm)           */}
+          {/* Clean frame index + film label/code only (NO color patches here). */}
+          {/* Inner margin (y: 4.80 ~ 5.50mm) stays strictly clean film base!   */}
+          {/* ================================================================= */}
+          {!is120 && showMarkings && (
+            <g
+              fill={palette.textColor}
+              fillOpacity={palette.textOpacity}
+              filter={palette.glowStrength > 0.05 ? `url(#${glowFilterId})` : undefined}
+              style={{
+                fontFamily: rebateFontFamily,
+                fontWeight: rebateFontWeight,
+                letterSpacing: rebateLetterSpacing,
+              }}
+            >
+              {Array.from({ length: rowCols }, (_, col) => {
+                const globalIdx = rowIndex * maxCols + col;
+                const frame = frames[col];
+                const frameNum = frame?.frame_number || String(globalIdx + 1);
+                const fx = geom.sidePad + col * (geom.frameW + geom.frameGap);
+                const isPrimarySlot = rowCols === 1 || col % 2 === 0;
+                const showPrimary = isXpan || isPrimarySlot;
+                const showSecondary = isXpan || !isPrimarySlot;
+
+                // Keep film label cleanly inside fx + 6.0 .. fx + 35.4mm
+                const baseLabelSize = effectiveLabel.length > 20 ? 1.18 : 1.24;
+                const labelStartX = fx + 6.0;
+                const maxPrimaryW = fx + 35.4 - labelStartX;
+                const estPrimaryW = estimateTextWidthMm(
+                  effectiveLabel,
+                  baseLabelSize,
+                  rebateTypography.spacingRatio,
+                );
+                const labelSize =
+                  estPrimaryW > maxPrimaryW && estPrimaryW > 0
+                    ? Math.max(0.88, baseLabelSize * (maxPrimaryW / estPrimaryW))
+                    : baseLabelSize;
+
+                // Secondary code: right half of XPan frame (fx + 37.5..) or odd col on regular 135 (fx + 8.6..)
+                const secTriX = isXpan ? fx + 37.5 : fx + 8.6;
+                const secTextX = isXpan ? fx + 38.9 : fx + 10.0;
+                const zeroDotX = isXpan ? fx + 57.5 : fx + 28.5;
+                const secMaxX = isXpan
+                  ? preset.has_zero_frame_dots
+                    ? fx + 56.2
+                    : fx + 64.4
+                  : preset.has_zero_frame_dots
+                    ? fx + 27.2
+                    : fx + 35.4;
+                const secMaxW = Math.max(4.0, secMaxX - secTextX);
+                const baseSecSize = 1.16;
+                const estSecW = estimateTextWidthMm(
+                  preset.secondary_code,
+                  baseSecSize,
+                  rebateTypography.spacingRatio,
+                );
+                const secSize =
+                  estSecW > secMaxW && estSecW > 0
+                    ? Math.max(0.86, baseSecSize * (secMaxW / estSecW))
+                    : baseSecSize;
+
+                return (
+                  <g key={`top135-${col}`}>
+                    {/* Clean left-aligned frame number in top outer margin */}
+                    <text
+                      x={fx + 0.6}
+                      y={MM135_TOP_TEXT_Y}
+                      fontSize={MM135_TEXT_SIZE}
+                      fontWeight={frameIndexFontWeight}
+                      textAnchor="start"
+                    >
+                      {frameNum}
+                    </text>
+
+                    {/* Primary slot (every XPan frame, or even col / 1-col truncated regular 135): film stock label */}
+                    {showPrimary && effectiveLabel && (
+                      <text
+                        x={labelStartX}
+                        y={MM135_TOP_TEXT_Y}
+                        fontSize={labelSize}
+                        textAnchor="start"
+                      >
+                        {effectiveLabel}
+                      </text>
+                    )}
+
+                    {/* Secondary slot (right half on XPan, or odd col on regular 135): small ▸ + secondary code */}
+                    {showSecondary && preset.secondary_code && (
+                      <g fillOpacity={palette.textOpacity * 0.9}>
+                        {renderForwardTriangle(secTriX, 1.0, 0.72, 0.72)}
+                        <text
+                          x={secTextX}
+                          y={MM135_TOP_TEXT_Y}
+                          fontSize={secSize}
+                          fontWeight={Math.min(700, rebateFontWeight)}
+                          textAnchor="start"
+                        >
+                          {preset.secondary_code}
+                        </text>
+                      </g>
+                    )}
+
+                    {showSecondary && preset.has_zero_frame_dots && (
+                      <circle cx={zeroDotX} cy={1.0} r={0.28} />
+                    )}
+                  </g>
+                );
+              })}
+            </g>
+          )}
+
+          {/* ================================================================= */}
+          {/* 35mm (135) ISO 1007 BOTTOM OUTER MARGIN (y: 33.00 ~ 35.00mm)      */}
+          {/* Strict Non-Overlapping 5-Slot Layout (Slots 1-4 mono, Slot 5 RGB) */}
+          {/* Inner margin (y: 29.50 ~ 30.20mm) stays strictly clean film base! */}
+          {/* ================================================================= */}
+          {!is120 && showMarkings && (
+            <>
+              <g
+                fill={palette.textColor}
+                fillOpacity={palette.textOpacity}
+                filter={palette.glowStrength > 0.05 ? `url(#${glowFilterId})` : undefined}
+                style={{
+                  fontFamily: rebateFontFamily,
+                  fontWeight: frameIndexFontWeight,
+                  letterSpacing: rebateLetterSpacing,
+                }}
+              >
+                {Array.from({ length: rowCols }, (_, col) => {
+                  const globalIdx = rowIndex * maxCols + col;
+                  const frame = frames[col];
+                  const frameNum = frame?.frame_number || String(globalIdx + 1);
+                  const fx = geom.sidePad + col * (geom.frameW + geom.frameGap);
+                  const halfLabel = `${frameNum}A`;
+
+                  const frameSeed = hash32(
+                    presetSeedBase ^ hashString32(frameNum) ^ Math.imul(globalIdx + 1, 2654435761),
+                  );
+
+                  const isKeykode = preset.barcode_style === "keykode_uss128";
+
+                  // Cinema Keykode:
+                  //   Regular 135: USS-128 (fx+5.0..17.8), dot (fx+19.0), Keykode (fx+18.8/19.9..32.0)
+                  //   XPan 65mm:   USS-128 (fx+5.0..24.0), dot (fx+25.2), Keykode (fx+25.0/26.2..58.0)
+                  if (isKeykode) {
+                    const kkBars = computeKeykodeUss128Bars(
+                      fx + 5.0,
+                      isXpan ? 19.0 : 12.8,
+                      frameSeed,
+                    );
+                    const footage = 4200 + globalIdx;
+                    const keykodeLabel = preset.keykode_prefix
+                      ? `${preset.keykode_prefix} ${footage}+00`
+                      : `${preset.secondary_code || effectiveLabel} ${footage}+00`;
+                    const kkDotX = isXpan ? fx + 25.2 : fx + 19.0;
+                    const kkTextX = isXpan
+                      ? preset.has_zero_frame_dots
+                        ? fx + 26.2
+                        : fx + 25.0
+                      : preset.has_zero_frame_dots
+                        ? fx + 19.9
+                        : fx + 18.8;
+                    const kkMaxW = (isXpan ? fx + 58.0 : fx + 32.0) - kkTextX;
+                    const estKkW =
+                      keykodeLabel.length * 1.04 * 0.62 +
+                      Math.max(0, keykodeLabel.length - 1) * 1.04 * 0.02;
+                    const kkFontSize =
+                      estKkW > kkMaxW && estKkW > 0
+                        ? Math.max(0.8, 1.04 * (kkMaxW / estKkW))
+                        : 1.04;
+
+                    return (
+                      <g key={`bot135-${col}`}>
+                        {/* Slot 1 (fx+0.6 ~ fx+4.4): main frame number, NO blunt triangle */}
+                        <text
+                          x={fx + 0.6}
+                          y={MM135_BOT_TEXT_Y}
+                          fontSize={MM135_TEXT_SIZE}
+                          textAnchor="start"
+                        >
+                          {frameNum}
+                        </text>
+
+                        {/* Barcode span (regular fx+5.0..17.8, XPan fx+5.0..24.0, y: 33.24..34.76) */}
+                        {kkBars.length > 0 && (
+                          <g fillOpacity={1} opacity={palette.barcodeOpacity}>
+                            {kkBars.map((b, bi) => (
+                              <rect
+                                key={`kk-${bi}`}
+                                x={b.x}
+                                y={33.24}
+                                width={b.w}
+                                height={1.52}
+                              />
+                            ))}
+                          </g>
+                        )}
+
+                        {/* Keykode span: optional zero-frame dot + Keykode string */}
+                        {preset.has_zero_frame_dots && (
+                          <circle cx={kkDotX} cy={34.0} r={0.28} />
+                        )}
+                        <text
+                          x={kkTextX}
+                          y={34.46}
+                          fontSize={kkFontSize}
+                          fontWeight={600}
+                          style={{
+                            fontFamily: "var(--font-mono)",
+                            letterSpacing: "0.02em",
+                          }}
+                          textAnchor="start"
+                        >
+                          {keykodeLabel}
+                        </text>
+                      </g>
+                    );
+                  }
+
+                  // Non-Cinema 135 (Dx135 & None): strict 5-slot non-overlapping layout
+                  const dxCombSpans: Array<{
+                    rects: Array<{ x: number; y: number; w: number; h: number }>;
+                    opacity: number;
+                  }> = [];
+
+                  if (preset.barcode_style === "dx135") {
+                    if (isSlide) {
+                      // Slide Slot 2: restrained, clean single comb DX block; Slot 4 stays empty
+                      dxCombSpans.push({
+                        rects: computeDx135CombBlocks(
+                          isXpan ? fx + 10.0 : fx + 6.4,
+                          isXpan ? fx + 24.0 : fx + 14.4,
+                          frameSeed,
+                        ),
+                        opacity: palette.barcodeOpacity * 0.68,
+                      });
+                    } else if (preset.has_half_frame_indices) {
+                      // Negative / B&W Slot 2: 1st comb DX block
+                      dxCombSpans.push({
+                        rects: computeDx135CombBlocks(
+                          fx + 5.0,
+                          isXpan ? fx + 29.5 : fx + 16.0,
+                          frameSeed,
+                        ),
+                        opacity: palette.barcodeOpacity,
+                      });
+                      // Negative / B&W Slot 4: 2nd comb DX block with distinct seed
+                      dxCombSpans.push({
+                        rects: computeDx135CombBlocks(
+                          isXpan ? fx + 37.5 : fx + 23.6,
+                          isXpan ? fx + 60.5 : fx + 32.0,
+                          hash32((frameSeed + 0x9e3779b9) >>> 0),
+                        ),
+                        opacity: palette.barcodeOpacity,
+                      });
+                    } else {
+                      // Negative / B&W without half-frame indices: extended comb DX block
+                      dxCombSpans.push({
+                        rects: computeDx135CombBlocks(
+                          fx + 5.0,
+                          isXpan ? fx + 60.5 : fx + 31.8,
+                          frameSeed,
+                        ),
+                        opacity: palette.barcodeOpacity,
+                      });
+                    }
+                  }
+
+                  // Slot 3 shift: regular 135 (16.8..22.8, center 19.8) vs XPan (30.5..36.5, center 33.5)
+                  const slot3Dx = isXpan ? 13.7 : 0;
+
+                  return (
+                    <g key={`bot135-${col}`}>
+                      {/* Slot 1 (fx+0.6 ~ fx+4.4): main frame number, NO triangle */}
+                      <text
+                        x={fx + 0.6}
+                        y={MM135_BOT_TEXT_Y}
+                        fontSize={MM135_TEXT_SIZE}
+                        textAnchor="start"
+                      >
+                        {frameNum}
+                      </text>
+
+                      {/* Slot 2 & Slot 4: unified comb-block DX edge barcodes */}
+                      {dxCombSpans.map((span, si) => (
+                        <g key={`dx-${si}`} fillOpacity={1} opacity={span.opacity}>
+                          {span.rects.map((r, ri) => (
+                            <rect
+                              key={ri}
+                              x={r.x}
+                              y={r.y}
+                              width={r.w}
+                              height={r.h}
+                            />
+                          ))}
+                        </g>
+                      ))}
+
+                      {/* Slot 3 (regular fx+16.8..22.8, XPan fx+30.5..36.5): half-frame + category-specific arrow */}
+                      {preset.has_half_frame_indices && isSlide && (
+                        <g>
+                          {renderSlideNibArrow(
+                            fx + 16.9 + slot3Dx,
+                            palette.textColor,
+                            palette.textOpacity,
+                          )}
+                          <text
+                            x={fx + 19.65 + slot3Dx}
+                            y={MM135_BOT_TEXT_Y}
+                            fontSize={1.2}
+                            textAnchor="start"
+                          >
+                            {halfLabel}
+                          </text>
+                        </g>
+                      )}
+
+                      {preset.has_half_frame_indices && !isSlide && (
+                        <g>
+                          <text
+                            x={fx + 19.8 + slot3Dx}
+                            y={33.92}
+                            fontSize={1.04}
+                            textAnchor="middle"
+                          >
+                            {halfLabel}
+                          </text>
+                          <line
+                            x1={fx + 17.05 + slot3Dx}
+                            x2={fx + 21.55 + slot3Dx}
+                            y1={34.48}
+                            y2={34.48}
+                            stroke={palette.textColor}
+                            strokeWidth={0.15}
+                            strokeOpacity={palette.textOpacity * 0.92}
+                          />
+                          <polygon
+                            points={`${(fx + 21.35 + slot3Dx).toFixed(3)},34.20 ${(fx + 22.55 + slot3Dx).toFixed(3)},34.48 ${(fx + 21.35 + slot3Dx).toFixed(3)},34.76`}
+                            fill={palette.textColor}
+                            fillOpacity={palette.textOpacity * 0.92}
+                          />
+                        </g>
+                      )}
+                    </g>
+                  );
+                })}
+              </g>
+
+              {/* Slot 5 (regular fx+32.6..35.6, XPan fx+61.6..64.6, cy=34.00): Color patches OUTSIDE glow filter */}
+              {colorPatchStyle !== "none" && (
+                <g>
+                  {Array.from({ length: rowCols }, (_, col) => {
+                    const fx = geom.sidePad + col * (geom.frameW + geom.frameGap);
+                    const patchFx = fx + (geom.frameW - 36.0);
+                    return (
+                      <g key={`patch135-${col}`}>
+                        {renderColorPatch(colorPatchStyle, patchFx, useContactPrint, isSlide)}
+                      </g>
+                    );
+                  })}
+                </g>
+              )}
+            </>
+          )}
+
+          {/* ================================================================= */}
+          {/* 120 MEDIUM FORMAT (ISO 732) SLIM REBATES                          */}
+          {/* Top (0.00..2.75mm): film stock label + right-aligned roll/batch # */}
+          {/* Bottom (58.75..61.50mm): centered ▸ frame# + inter-frame tiny ▸   */}
+          {/* ================================================================= */}
+          {is120 && showMarkings && (
+            <g
+              fill={palette.textColor}
+              fillOpacity={palette.textOpacity}
+              filter={palette.glowStrength > 0.05 ? `url(#${glowFilterId})` : undefined}
+              style={{
+                fontFamily: rebateFontFamily,
+                fontWeight: rebateFontWeight,
+                letterSpacing: rebateLetterSpacing,
+              }}
+            >
+              {Array.from({ length: rowCols }, (_, col) => {
+                const frameIdx = rowIndex * maxCols + col;
+                const fx = geom.sidePad + col * geom.pitch;
+                const batchNum = String(41 + frameIdx);
+                const batchRightX = fx + geom.frameW - 2.2;
+                const batchW = estimateTextWidthMm(
+                  batchNum,
+                  1.18,
+                  rebateTypography.spacingRatio,
+                );
+                const labelX = fx + geom.frameW * 0.14;
+                const maxLabelW = Math.max(8.0, batchRightX - batchW - 3.0 - labelX);
+
+                let topLabel = effectiveLabel;
+                if (
+                  topLabel &&
+                  frameIdx % 2 === 1 &&
+                  preset.secondary_code &&
+                  !topLabel.toUpperCase().includes(preset.secondary_code.toUpperCase())
+                ) {
+                  const candidate = `${topLabel}  ${preset.secondary_code}`;
+                  const candidateW = estimateTextWidthMm(
+                    candidate,
+                    MM120_TEXT_SIZE,
+                    rebateTypography.spacingRatio,
+                  );
+                  if (candidateW <= maxLabelW) {
+                    topLabel = candidate;
+                  }
+                }
+
+                const estLabelW = estimateTextWidthMm(
+                  topLabel,
+                  MM120_TEXT_SIZE,
+                  rebateTypography.spacingRatio,
+                );
+                const labelFontSize =
+                  estLabelW > maxLabelW && estLabelW > 0
+                    ? Math.max(0.95, MM120_TEXT_SIZE * (maxLabelW / estLabelW))
+                    : MM120_TEXT_SIZE;
+
+                return (
+                  <g key={`top120-${col}`}>
+                    {topLabel && (
+                      <text
+                        x={labelX}
+                        y={MM120_TOP_TEXT_Y}
+                        fontSize={labelFontSize}
+                        textAnchor="start"
+                      >
+                        {topLabel}
+                      </text>
+                    )}
+                    <text
+                      x={batchRightX}
+                      y={MM120_TOP_TEXT_Y}
+                      fontSize={1.18}
+                      fillOpacity={palette.textOpacity * 0.78}
+                      textAnchor="end"
+                    >
+                      {batchNum}
+                    </text>
+                  </g>
+                );
+              })}
+            </g>
+          )}
+
+          {is120 && showMarkings && (
+            <g
+              fill={palette.textColor}
+              fillOpacity={palette.textOpacity}
+              filter={palette.glowStrength > 0.05 ? `url(#${glowFilterId})` : undefined}
+              style={{
+                fontFamily: rebateFontFamily,
+                fontWeight: frameIndexFontWeight,
+                letterSpacing: rebateLetterSpacing,
+              }}
+            >
+              {Array.from({ length: rowCols }, (_, col) => {
+                const globalIdx = rowIndex * maxCols + col;
+                const frame = frames[col];
+                const frameNum = frame?.frame_number || String(globalIdx + 1);
+                const fx = geom.sidePad + col * geom.pitch;
+                const cx = fx + geom.frameW * 0.5;
+                const numW = estimateTextWidthMm(
+                  frameNum,
+                  MM120_TEXT_SIZE,
+                  rebateTypography.spacingRatio,
+                );
+                const triW = 0.92;
+                const triH = 0.74;
+                const gap = 0.68;
+                const totalW = triW + gap + numW;
+                const gx = cx - totalW * 0.5;
+                const gapCx = fx + geom.frameW + MM120_FRAME_GAP * 0.5;
+
+                return (
+                  <g key={`bot120-${col}`}>
+                    {/* Centered ▸ + frame number under frame */}
+                    {renderForwardTriangle(gx, MM120_BOT_MID_Y, triW, triH)}
+                    <text
+                      x={gx + 1.6}
+                      y={MM120_BOT_TEXT_Y}
+                      fontSize={MM120_TEXT_SIZE}
+                      textAnchor="start"
+                    >
+                      {frameNum}
+                    </text>
+
+                    {/* Inter-frame boundary registration mark (tiny ▸ centered in gap) */}
+                    {col < rowCols - 1 &&
+                      renderForwardTriangle(
+                        gapCx - 0.31,
+                        MM120_BOT_MID_Y,
+                        0.62,
+                        0.5,
+                        palette.textOpacity * 0.68,
+                      )}
+                  </g>
+                );
+              })}
+            </g>
+          )}
+        </svg>
+
+        {/* CAMERA FRAME GATES (exact physical mm coordinates inside strip) */}
+        <div
+          className="frames-layer"
+          style={{
+            top: `${(geom.rebateH / geom.stripH) * 100}%`,
+            height: `${(geom.frameH / geom.stripH) * 100}%`,
+          }}
+        >
+          {Array.from({ length: rowCols }, (_, col) => {
+            const globalIdx = rowIndex * maxCols + col;
+            const frame = frames[col];
+            const fxMm = geom.sidePad + col * (geom.frameW + geom.frameGap);
+            const leftPct = (fxMm / geom.stripW) * 100;
+            const widthPct = (geom.frameW / geom.stripW) * 100;
+            const microShiftX =
+              analogFeel && col > 0
+                ? (hashUnit(8800 + rowIndex * 41 + col * 13) - 0.5) * 1.8
+                : 0;
+
+            if (!frame) {
+              return (
+                <div
+                  key={col}
+                  className={`frame-gate empty-slot ${dragOverIdx === globalIdx ? "drag-over" : ""}`}
+                  style={{
+                    left: `${leftPct}%`,
+                    width: `${widthPct}%`,
+                    transform:
+                      microShiftX !== 0 ? `translateX(${microShiftX.toFixed(2)}px)` : undefined,
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragOverIdx(globalIdx);
+                  }}
+                  onDragLeave={() => setDragOverIdx(null)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragOverIdx(null);
+                    const srcRaw = e.dataTransfer.getData("application/x-warmsheet-frame-index");
+                    if (srcRaw !== "") {
+                      onReorderFrames(Number(srcRaw), globalIdx);
+                    }
+                  }}
+                >
+                  <div className="frame-img-viewport empty-slot-inner">
+                    <span className="empty-slot-num">
+                      {String(globalIdx + 1).padStart(2, "0")}
+                    </span>
+                  </div>
+                </div>
+              );
+            }
+
+            const isSelected = selectedFrameId === frame.id;
+            const previewUrl = toAssetUrl(
+              frame.cached_preview_path ?? frame.cached_source_path ?? frame.source_abs_path,
+            );
+            const imgLayout = computeFrameImageStyle(frame, fmtMeta.aspect);
+
+            return (
+              <div
+                key={frame.id}
+                data-frame-id={frame.id}
+                className={`frame-gate ${isSelected ? "selected" : ""} ${dragOverIdx === globalIdx ? "drag-over" : ""}`}
+                style={{
+                  left: `${leftPct}%`,
+                  width: `${widthPct}%`,
+                  transform:
+                    microShiftX !== 0 ? `translateX(${microShiftX.toFixed(2)}px)` : undefined,
+                  cursor: loupeActive
+                    ? "none"
+                    : toolMode === "note"
+                      ? "crosshair"
+                      : toolMode === "crop"
+                        ? isSelected
+                          ? "grab"
+                          : "pointer"
+                        : "pointer",
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOverIdx(globalIdx);
+                }}
+                onDragLeave={() => setDragOverIdx(null)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragOverIdx(null);
+                  const srcRaw = e.dataTransfer.getData("application/x-warmsheet-frame-index");
+                  if (srcRaw !== "") {
+                    onReorderFrames(Number(srcRaw), globalIdx);
+                  }
+                }}
+                onWheel={(e) => {
+                  // Only zoom frame on wheel when CROP tool is explicitly active (allows free scroll in SELECT mode)
+                  if (loupeActive || toolMode !== "crop") return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  if (!isSelected) {
+                    onSelectFrame(frame, {
+                      left: rect.left,
+                      top: rect.top,
+                      width: rect.width,
+                      height: rect.height,
+                    });
+                  }
+                  const step = e.deltaY < 0 ? 0.04 : -0.04;
+                  const nextZoom = Math.min(
+                    2.0,
+                    Math.max(1.0, Number((frame.crop.zoom + step).toFixed(3))),
+                  );
+                  onUpdateFrameCrop(frame.id, { ...frame.crop, zoom: nextZoom });
+                }}
+                onPointerDown={(e) => {
+                  if (e.button !== 0) return;
+                  // Drag-pan strictly active ONLY in CROP mode; SELECT mode stays clean for free scrolling & clicking
+                  if (toolMode !== "crop") return;
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  panStateRef.current = {
+                    frameId: frame.id,
+                    startX: e.clientX,
+                    startY: e.clientY,
+                    origDx: frame.crop.dx,
+                    origDy: frame.crop.dy,
+                    zoom: frame.crop.zoom,
+                    rectW: rect.width,
+                    rectH: rect.height,
+                    maxShiftGateX: imgLayout.maxShiftGateX,
+                    maxShiftGateY: imgLayout.maxShiftGateY,
+                    moved: false,
+                  };
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                }}
+                onPointerMove={(e) => {
+                  const ps = panStateRef.current;
+                  if (!ps || ps.frameId !== frame.id) return;
+                  const deltaX = e.clientX - ps.startX;
+                  const deltaY = e.clientY - ps.startY;
+                  if (Math.abs(deltaX) > 2 || Math.abs(deltaY) > 2) {
+                    ps.moved = true;
+                  }
+                  if (!ps.moved) return;
+
+                  // 1:1 cursor-locked pan clamped strictly to allowable cover-fit travel (zero black borders!)
+                  const nextDx =
+                    ps.maxShiftGateX > 0.0005
+                      ? Math.max(
+                          -0.5,
+                          Math.min(
+                            0.5,
+                            ps.origDx + ((deltaX / Math.max(1, ps.rectW)) / ps.maxShiftGateX) * 0.5,
+                          ),
+                        )
+                      : ps.origDx;
+                  const nextDy =
+                    ps.maxShiftGateY > 0.0005
+                      ? Math.max(
+                          -0.5,
+                          Math.min(
+                            0.5,
+                            ps.origDy + ((deltaY / Math.max(1, ps.rectH)) / ps.maxShiftGateY) * 0.5,
+                          ),
+                        )
+                      : ps.origDy;
+
+                  onUpdateFrameCrop(frame.id, {
+                    zoom: ps.zoom,
+                    dx: Number(nextDx.toFixed(4)),
+                    dy: Number(nextDy.toFixed(4)),
+                  });
+                }}
+                onPointerUp={(e) => {
+                  const ps = panStateRef.current;
+                  if (ps && ps.frameId === frame.id) {
+                    panStateRef.current = null;
+                    try {
+                      e.currentTarget.releasePointerCapture(e.pointerId);
+                    } catch {
+                      // ignore
+                    }
+                    if (!ps.moved) {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      onSelectFrame(frame, {
+                        left: rect.left,
+                        top: rect.top,
+                        width: rect.width,
+                        height: rect.height,
+                      });
+                    }
+                  }
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const gateRect = {
+                    left: rect.left,
+                    top: rect.top,
+                    width: rect.width,
+                    height: rect.height,
+                  };
+                  if (toolMode === "select" || toolMode === "crop") {
+                    onSelectFrame(frame, gateRect);
+                    return;
+                  }
+                  const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
+                  const relY = (e.clientY - rect.top) / Math.max(1, rect.height);
+                  onFrameToolClick(frame, relX, relY, e.clientX, e.clientY, gateRect);
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const gateRect = {
+                    left: rect.left,
+                    top: rect.top,
+                    width: rect.width,
+                    height: rect.height,
+                  };
+                  onSelectFrame(frame, gateRect);
+                  onFrameContextMenu?.(frame, e.clientX, e.clientY, gateRect);
+                }}
+              >
+                {/* Clipped image viewport only — markers & notes stay outside clipping */}
+                <div className="frame-img-viewport">
+                  {previewUrl ? (
+                    <img
+                      src={previewUrl}
+                      alt={frame.original_filename}
+                      className="frame-img"
+                      decoding="async"
+                      loading="lazy"
+                      draggable={false}
+                      style={{
+                        width: `${imgLayout.widthPct.toFixed(4)}%`,
+                        height: `${imgLayout.heightPct.toFixed(4)}%`,
+                        transform: imgLayout.transform,
+                      }}
+                    />
+                  ) : (
+                    <div className="empty-slot-inner">
+                      <span className="empty-slot-num">NO PREVIEW</span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Drag-to-reorder handle */}
+                <div
+                  className="frame-drag-grip"
+                  draggable
+                  title="Drag to reorder frame"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                  onDragStart={(e) => {
+                    e.stopPropagation();
+                    e.dataTransfer.setData(
+                      "application/x-warmsheet-frame-index",
+                      String(frame.index),
+                    );
+                    e.dataTransfer.effectAllowed = "move";
+                  }}
+                >
+                  <GripVertical size={11} />
+                </div>
+
+                {/* Zoom badge when cropped > 1.00x */}
+                {frame.crop.zoom > 1.005 && (
+                  <div className="frame-zoom-pill">{frame.crop.zoom.toFixed(2)}×</div>
+                )}
+
+                {/* Broken-link badge (cached preview remains visible) */}
+                {frame.source_missing && (
+                  <button
+                    type="button"
+                    className="frame-missing-badge"
+                    title="Original file missing — click to relink (cached preview active)"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRelinkFrameClick(frame.id);
+                    }}
+                  >
+                    <Link2Off size={9} />
+                    <span>RELINK</span>
+                  </button>
+                )}
+
+                {/* Cut-level grease pencil marker (unclipped over frame edge!) */}
+                <FrameMarkerSvg marker={frame.marker} />
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Dedicated overflow-visible analog wax-pencil split lines & single-cut exception ticks */}
+        {rowCutMarkings.length > 0 && (
+          <svg
+            className="film-strip-split-layer"
+            viewBox={`0 0 ${geom.stripW} ${geom.stripH}`}
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
+            <g opacity={0.89}>
+              {rowCutMarkings.map(({ col, marking: m }) => {
+              const u = splitUnit;
+              const fx = geom.sidePad + col * geom.pitch;
+              const seed = m.seed || 1337;
+              const color = isLightSurface
+                ? MARKER_COLOR_HEX_LIGHT_SURFACE[m.color]
+                : MARKER_COLOR_HEX[m.color];
+              const label = m.label.trim();
+
+              if (m.kind === "split") {
+                const splitX =
+                  col === 0
+                    ? Math.max(0.3 * u, geom.sidePad * 0.45)
+                    : fx - geom.frameGap * 0.5;
+                const yTop = -5.6 * u;
+                const yBot = geom.stripH + 2.8 * u;
+                const topStartX = splitX + (hashUnit(seed) - 0.5) * 0.36 * u;
+                const mainPath = buildSplitVerticalPath(splitX, yTop, yBot, seed, u);
+                const grainPath = buildSplitVerticalPath(
+                  splitX,
+                  yTop,
+                  yBot,
+                  seed,
+                  u,
+                  0.16 * u,
+                  131,
+                );
+
+                const splitFontSize = 2.65 * u;
+                const estLabelW = label ? estimateTextWidthMm(label, splitFontSize * 0.84, 0.02) : 0;
+                const flipLeft =
+                  label.length > 0 &&
+                  ((col === rowCols - 1 && rowCols >= 3 && label.length > 14) ||
+                    (splitX > geom.fullStripW * 0.72 &&
+                      splitX + 3.6 * u + estLabelW > geom.fullStripW));
+                // Keep top hook ALWAYS pointing right (`↱`) to indicate "FROM HERE ->" cleanly
+                const elbowPath = buildSplitElbowPath(topStartX, yTop, 1, seed, u);
+                const labelX = flipLeft ? splitX - 2.0 * u : splitX + 3.6 * u;
+                const labelY = flipLeft ? yTop + 0.95 * u : yTop + 1.35 * u;
+
+                return (
+                  <g key={`split-${m.frameId}`}>
+                    <path
+                      d={mainPath}
+                      fill="none"
+                      stroke={color}
+                      strokeWidth={0.72 * u}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeOpacity={isLightSurface ? 0.94 : 0.92}
+                    />
+                    <path
+                      d={grainPath}
+                      fill="none"
+                      stroke={color}
+                      strokeWidth={0.38 * u}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeOpacity={0.44}
+                    />
+                    <path
+                      d={elbowPath}
+                      fill="none"
+                      stroke={color}
+                      strokeWidth={0.58 * u}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeOpacity={isLightSurface ? 0.94 : 0.92}
+                    />
+                    {label && (
+                      <text
+                        x={labelX}
+                        y={labelY}
+                        fontSize={splitFontSize}
+                        fontWeight={400}
+                        textAnchor={flipLeft ? "end" : "start"}
+                        fill={color}
+                        fillOpacity={isLightSurface ? 0.96 : 0.94}
+                        transform={`rotate(-1.6 ${labelX.toFixed(2)} ${labelY.toFixed(2)})`}
+                        style={{
+                          fontFamily: "var(--font-hand)",
+                          letterSpacing: "0.01em",
+                        }}
+                      >
+                        {renderHandMarkingTspans(label, seed + 501, u)}
+                      </text>
+                    )}
+                  </g>
+                );
+              }
+
+              // Single-cut exception arrow descending from the top outer gutter into the upper sprocket/rebate
+              const cx = fx + geom.frameW * 0.5;
+              const tickTopY = -4.6 * u;
+              const tickEndY = is120
+                ? MM120_REBATE_H * 0.82
+                : MM135_TOP_PERF_Y + MM135_PERF_H * 0.72;
+              const tickMain = buildSingleCutTickPath(cx, tickTopY, tickEndY, seed, u);
+              const tickGrain = buildSingleCutTickPath(
+                cx,
+                tickTopY,
+                tickEndY,
+                seed,
+                u,
+                0.14 * u,
+                149,
+              );
+              const arrowWingDx = is120 ? 1.45 : 1.25;
+              const arrowWingDy = is120 ? 1.75 : 1.65;
+              const arrowMainPath = buildTickArrowheadPath(
+                tickMain.tipX,
+                tickEndY,
+                seed,
+                arrowWingDx,
+                arrowWingDy,
+              );
+              const arrowGrainPath = buildTickArrowheadPath(
+                tickMain.tipX,
+                tickEndY,
+                seed + 71,
+                arrowWingDx * 0.92,
+                arrowWingDy * 0.92,
+                0.12 * u,
+              );
+
+              const tickFontSize = 2.45 * u;
+              const estTickLabelW = label ? estimateTextWidthMm(label, tickFontSize * 0.84, 0.02) : 0;
+              const tickFlipLeft =
+                label.length > 0 && cx + 1.85 * u + estTickLabelW > geom.fullStripW;
+              const tickLabelX = tickFlipLeft ? cx - 1.85 * u : cx + 1.85 * u;
+              const tickLabelY = -1.35 * u;
+
+              return (
+                <g key={`tick-${m.frameId}`}>
+                  <path
+                    d={tickMain.d}
+                    fill="none"
+                    stroke={color}
+                    strokeWidth={0.68 * u}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeOpacity={isLightSurface ? 0.94 : 0.92}
+                  />
+                  <path
+                    d={tickGrain.d}
+                    fill="none"
+                    stroke={color}
+                    strokeWidth={0.36 * u}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeOpacity={0.44}
+                  />
+                  <path
+                    d={arrowMainPath}
+                    fill="none"
+                    stroke={color}
+                    strokeWidth={0.64 * u}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeOpacity={isLightSurface ? 0.94 : 0.92}
+                  />
+                  <path
+                    d={arrowGrainPath}
+                    fill="none"
+                    stroke={color}
+                    strokeWidth={0.34 * u}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeOpacity={0.42}
+                  />
+                  {label && (
+                    <text
+                      x={tickLabelX}
+                      y={tickLabelY}
+                      fontSize={tickFontSize}
+                      fontWeight={400}
+                      textAnchor={tickFlipLeft ? "end" : "start"}
+                      fill={color}
+                      fillOpacity={isLightSurface ? 0.95 : 0.92}
+                      transform={`rotate(-1.6 ${tickLabelX.toFixed(2)} ${tickLabelY.toFixed(2)})`}
+                      style={{
+                        fontFamily: "var(--font-hand)",
+                        letterSpacing: "0.01em",
+                      }}
+                    >
+                      {renderHandMarkingTspans(label, seed + 909, u)}
+                    </text>
+                  )}
+                </g>
+              );
+            })}
+            </g>
+          </svg>
+        )}
+      </div>
+    </div>
+  );
+};

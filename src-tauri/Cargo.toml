@@ -1,0 +1,45 @@
+[package]
+name = "warmsheet"
+version = "0.1.0"
+description = "WarmSheet — Standalone Analog Contact Sheet Studio"
+authors = ["WarmSheet Studio"]
+edition = "2021"
+
+[lib]
+name = "warmsheet_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+tauri-plugin-deep-link = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp", "bmp"] }
+tiny-skia = "0.11"
+ab_glyph = "0.2"
+pdf-writer = "0.12"
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors"] }
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+walkdir = "2"
+url = "2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rayon = "1.10"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-single-instance = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+# Optimize all third-party crates (image, zune-jpeg, png, fdeflate, miniz_oxide, tiny-skia, pdf-writer, etc.) even in dev/debug builds
+[profile.dev.package."*"]
+opt-level = 3

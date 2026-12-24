@@ -1,0 +1,23 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+
+# Node & Frontend build
+node_modules
+dist
+dist-ssr
+*.local
+
+# Rust / Tauri
+src-tauri/target
+src-tauri/WixTools
+dist-windows
+
+# Local test catalogs & sheets
+*.wcat
+*.wsheet
+
+# OS
+.DS_Store
+Thumbs.db
