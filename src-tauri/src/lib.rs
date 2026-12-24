@@ -109,6 +109,9 @@ pub fn extract_wcat_from_args<I: IntoIterator<Item = String>>(args: I) -> Option
         if let Some(path) = extract_wcat_from_url(trimmed) {
             return Some(path);
         }
+        if trimmed.contains("://") {
+            continue;
+        }
         let candidate = strip_trailing_path_separators(PathBuf::from(trimmed));
         if is_wcat_package_path(&candidate) {
             return Some(candidate);
@@ -438,19 +441,40 @@ mod tests {
 
     #[test]
     fn wcat_url_extraction_handles_file_urls_encoding_and_trailing_slash() {
-        assert_eq!(
-            extract_wcat_from_url("file:///tmp/My%20Roll.wcat"),
-            Some(PathBuf::from("/tmp/My Roll.wcat"))
-        );
-        assert_eq!(
-            extract_wcat_from_url("file:///tmp/My%20Roll.wcat/"),
-            Some(PathBuf::from("/tmp/My Roll.wcat"))
-        );
-        assert_eq!(
-            extract_wcat_from_url("file:///tmp/Archive.WCAT/"),
-            Some(PathBuf::from("/tmp/Archive.WCAT"))
-        );
-        assert_eq!(extract_wcat_from_url("file:///tmp/roll.wsheet"), None);
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                extract_wcat_from_url("file:///C:/tmp/My%20Roll.wcat"),
+                Some(PathBuf::from(r"C:\tmp\My Roll.wcat"))
+            );
+            assert_eq!(
+                extract_wcat_from_url("file:///C:/tmp/My%20Roll.wcat/"),
+                Some(PathBuf::from(r"C:\tmp\My Roll.wcat"))
+            );
+            assert_eq!(
+                extract_wcat_from_url("file:///C:/tmp/Archive.WCAT/"),
+                Some(PathBuf::from(r"C:\tmp\Archive.WCAT"))
+            );
+            assert_eq!(extract_wcat_from_url("file:///C:/tmp/roll.wsheet"), None);
+        }
+
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                extract_wcat_from_url("file:///tmp/My%20Roll.wcat"),
+                Some(PathBuf::from("/tmp/My Roll.wcat"))
+            );
+            assert_eq!(
+                extract_wcat_from_url("file:///tmp/My%20Roll.wcat/"),
+                Some(PathBuf::from("/tmp/My Roll.wcat"))
+            );
+            assert_eq!(
+                extract_wcat_from_url("file:///tmp/Archive.WCAT/"),
+                Some(PathBuf::from("/tmp/Archive.WCAT"))
+            );
+            assert_eq!(extract_wcat_from_url("file:///tmp/roll.wsheet"), None);
+        }
+
         assert_eq!(
             extract_wcat_from_url("warmsheet://import?manifest=%2Ftmp%2Farchive.wcat"),
             None
@@ -470,9 +494,24 @@ mod tests {
             ]),
             Some(PathBuf::from("/tmp/Studio.wcat"))
         );
+
+        #[cfg(windows)]
+        assert_eq!(
+            extract_wcat_from_args(vec!["file:///C:/tmp/Film%202026.wcat/".to_string()]),
+            Some(PathBuf::from(r"C:\tmp\Film 2026.wcat"))
+        );
+
+        #[cfg(not(windows))]
         assert_eq!(
             extract_wcat_from_args(vec!["file:///tmp/Film%202026.wcat/".to_string()]),
             Some(PathBuf::from("/tmp/Film 2026.wcat"))
+        );
+
+        assert_eq!(
+            extract_wcat_from_args(vec![
+                "warmsheet://import?manifest=%2Ftmp%2Farchive.wcat".to_string(),
+            ]),
+            None
         );
         assert_eq!(
             extract_wcat_from_args(vec![
