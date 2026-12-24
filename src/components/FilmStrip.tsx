@@ -501,6 +501,7 @@ function renderColorPatch(
 function computeFrameImageStyle(
   frame: FrameItem,
   gateAspect: number,
+  naturalAspect?: number,
 ): {
   widthPct: number;
   heightPct: number;
@@ -509,7 +510,11 @@ function computeFrameImageStyle(
   maxShiftGateY: number;
 } {
   const srcAspect =
-    frame.width > 0 && frame.height > 0 ? frame.width / frame.height : gateAspect;
+    naturalAspect && naturalAspect > 0
+      ? naturalAspect
+      : frame.width > 0 && frame.height > 0
+        ? frame.width / frame.height
+        : gateAspect;
   const coverRatioX = Math.max(1, srcAspect / gateAspect);
   const coverRatioY = Math.max(1, gateAspect / srcAspect);
   const z = Math.min(2.0, Math.max(1.0, frame.crop.zoom));
@@ -563,6 +568,7 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
   const useContactPrint = !isSlide && stripRenderMode === "contact_print";
 
   const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
+  const [naturalAspects, setNaturalAspects] = useState<Record<string, number>>({});
   const panStateRef = useRef<{
     frameId: string;
     startX: number;
@@ -1450,7 +1456,12 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
             const previewUrl = toAssetUrl(
               frame.cached_preview_path ?? frame.cached_source_path ?? frame.source_abs_path,
             );
-            const imgLayout = computeFrameImageStyle(frame, fmtMeta.aspect);
+            const naturalAspectKey = previewUrl ? `${frame.id}:${previewUrl}` : "";
+            const imgLayout = computeFrameImageStyle(
+              frame,
+              fmtMeta.aspect,
+              naturalAspectKey ? naturalAspects[naturalAspectKey] : undefined,
+            );
 
             return (
               <div
@@ -1625,6 +1636,19 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
                       decoding="async"
                       loading="lazy"
                       draggable={false}
+                      onLoad={(e) => {
+                        const nw = e.currentTarget.naturalWidth;
+                        const nh = e.currentTarget.naturalHeight;
+                        if (nw > 0 && nh > 0 && naturalAspectKey) {
+                          const ratio = nw / nh;
+                          setNaturalAspects((prev) =>
+                            prev[naturalAspectKey] &&
+                            Math.abs(prev[naturalAspectKey] - ratio) < 0.0005
+                              ? prev
+                              : { ...prev, [naturalAspectKey]: ratio },
+                          );
+                        }
+                      }}
                       style={{
                         width: `${imgLayout.widthPct.toFixed(4)}%`,
                         height: `${imgLayout.heightPct.toFixed(4)}%`,

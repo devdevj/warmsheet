@@ -379,6 +379,12 @@ pub fn ingest_live_frame(
         .bytes()
         .fold(173u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
 
+    let (stored_w, stored_h) = if orig_abs.is_some() {
+        (width, height)
+    } else {
+        (live_w, live_h)
+    };
+
     Ok(FrameItem {
         id,
         index: frame_index,
@@ -392,8 +398,8 @@ pub fn ingest_live_frame(
         cached_source_path: Some(live_path.to_string_lossy().to_string()),
         source_missing: false,
         is_live_ingested: true,
-        width: live_w.max(width.min(LIVE_INGEST_MAX_EDGE)),
-        height: live_h.max(height.min(LIVE_INGEST_MAX_EDGE)),
+        width: stored_w,
+        height: stored_h,
         crop: FrameCrop::default(),
         marker: FrameMarker {
             seed,
@@ -511,6 +517,24 @@ pub fn refresh_source_links(project: &mut WsheetProject) {
                     .map(|p| Path::new(p).is_file())
                     .unwrap_or(false);
             frame.source_missing = !live_ok;
+
+            // Self-heal legacy live frames whose width/height were independently clamped to 2000x2000
+            if let Some(dim_path) = resolve_best_export_path(frame, proj_path) {
+                if let Ok((actual_w, actual_h)) = image::image_dimensions(&dim_path) {
+                    if actual_w > 0 && actual_h > 0 {
+                        let actual_aspect = actual_w as f64 / actual_h as f64;
+                        let stored_aspect = if frame.width > 0 && frame.height > 0 {
+                            frame.width as f64 / frame.height as f64
+                        } else {
+                            0.0
+                        };
+                        if (actual_aspect - stored_aspect).abs() > 0.02 {
+                            frame.width = actual_w;
+                            frame.height = actual_h;
+                        }
+                    }
+                }
+            }
         } else {
             let orig = resolve_original_path(frame, proj_path);
             frame.source_missing = orig.is_none();
@@ -777,7 +801,17 @@ mod tests {
         let live_path = PathBuf::from(frame.cached_source_path.unwrap());
         assert!(live_path.is_file());
         let saved = image::open(&live_path).unwrap();
-        assert_eq!(saved.dimensions().0.max(saved.dimensions().1), 2000);
+        let (sw, sh) = saved.dimensions();
+        assert_eq!(sw.max(sh), 2000);
+        // Must preserve true 3:2 aspect ratio instead of clamping both axes independently
+        assert_eq!((frame.width, frame.height), (sw, sh));
+        let stored_aspect = frame.width as f64 / frame.height as f64;
+        assert!(
+            (stored_aspect - 1.5).abs() < 0.01,
+            "Expected ~1.5 aspect ratio, got {}x{} ({stored_aspect:.3})",
+            frame.width,
+            frame.height
+        );
     }
 
     #[test]
