@@ -161,7 +161,7 @@ fn cleanup_discarded_live_frame_files(discarded: &FrameItem, kept: &FrameItem) {
 async fn health_handler() -> Json<Value> {
     Json(json!({
         "app": "warmsheet",
-        "version": "0.1.0",
+        "version": env!("CARGO_PKG_VERSION"),
         "status": "ok"
     }))
 }

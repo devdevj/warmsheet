@@ -2,13 +2,17 @@
 
 > **WarmSheet — Standalone Analog Contact Sheet Studio**
 
-[![Version](https://img.shields.io/badge/version-0.1.0-c88a4b?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.2.0-c88a4b?style=flat-square)](./CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-2a2a2e?style=flat-square)](#개발--빌드-방법)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white)](https://v2.tauri.app/)
 [![Rust](https://img.shields.io/badge/Rust-stable-ce422b?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![React](https://img.shields.io/badge/React%2018-TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://react.dev/)
 [![WebGL](https://img.shields.io/badge/WebGL-Optical%20Loupe-990000?style=flat-square)](#high-speed-scan-import--studio-editing)
 [![SQLite](https://img.shields.io/badge/SQLite-rusqlite%20bundled-003B57?style=flat-square&logo=sqlite&logoColor=white)](#wcat-package-catalog--archive-stats)
+
+<p align="center">
+  <img src="./public/splash-bg.jpg" alt="WarmSheet — Standalone Analog Contact Sheet Studio" width="840" />
+</p>
 
 **WarmSheet**는 아날로그 필름 스캔 이미지를 실제 암실 밀착 시트(Contact Sheet)의 물리 규격 그대로 렌더링·검수·아카이빙·고해상도 출력할 수 있는 **크로스플랫폼(macOS / Windows) 네이티브 데스크톱 스튜디오 앱**입니다.
 
@@ -28,7 +32,8 @@
 - **실물 물리 비율 규격:** ISO 1007 135 포맷(35mm `36×24mm` 및 XPan `65×24mm`)과 ISO 732 120 중형 포맷(`6×4.5`, `6×6`, `6×7`, `6×9`, `6×12`, `6×17`)의 프레임·퍼포레이션·래빗 간격을 실물 치수 비율로 재현합니다.
 - **정밀 필름 엣지 마킹:** 2트랙 콤(Comb) DX 바코드, 시네마 Keykode, 프레임 번호 및 스톡 레터링을 정교하게 렌더링합니다.
 - **43종 내장 필름 프리셋 + 커스텀 JSON:** Kodak, Fujifilm, Ilford, Cinestill, Fomapan 등 43종 내장 프리셋을 제공하며 사용자 정의 JSON 프리셋을 추가할 수 있습니다.
-- **스마트 스트립 레이아웃:** 스캔 수량에 맞춘 `AUTO` 컷 수 자동 계산과 마지막 스트립이 자연스럽게 끝나는 끊긴(Truncated) 스트립 렌더링을 지원합니다.
+- **스마트 스트립 레이아웃 & 뒤쪽부터 필름 스트립 커팅 (`Strip Cut Anchor: START / END` · 첫 줄 우측 정렬):** 스캔 수량에 맞춘 `AUTO` 컷 수 자동 계산과 끊긴(Truncated) 스트립 렌더링을 지원하며, `END` 모드를 선택하면 뒤쪽부터 6컷·5컷 단위로 커팅하고 남은 첫 줄 스트립을 우측 끝선에 자동 정렬합니다(프리뷰 & 고해상도 내보내기 1:1 일치).
+- **A안 Optical Contact Print Leader / Tail Burn 리베이트 블리드 (`AUTO / OFF / MANUAL`):** 롤의 첫 컷 좌측 또는 마지막 컷 우측의 빛샘(탄 구간)을 자동 감지해 위·아래 리베이트와 외곽 테두리까지 암실 밀착인화 톤과 웜 할레이션으로 자연스럽게 연결합니다.
 - **다크룸 & 라이트박스 서페이스:** Darkroom Contact Print, Film Base, E-6 5000K 라이트박스 모드를 제공하며 Darkroom Fiber Matte Paper 및 아크릴 라이트박스 텍스처를 화면 프리뷰와 고해상도 내보내기에서 1:1로 구현합니다.
 
 ### High-Speed Scan Import & Studio Editing
@@ -44,14 +49,14 @@
 - **시각적 변화 표시 마커:** 메타데이터 변경 지점을 자동 감지해 표시하는 스마트 디프 자동 분할선(`↱`), 수동 구간 분리 `SPLIT |`, 단발성 변경을 표시하는 단발 예외 틱(`↓`)을 스트립 위에 직관적으로 표기합니다.
 
 ### `.wcat` Package Catalog & Archive Stats
-- **`.wcat` 단일 패키지 카탈로그:** SQLite 기반 카탈로그와 썸네일/시트 데이터를 macOS에서는 Finder 더블클릭으로 열리는 단일 `.wcat` 패키지로, Windows/Linux에서는 일반 디렉토리 구조로 완벽 호환되게 관리합니다.
+- **`.wcat` 단일 패키지 카탈로그 & macOS 확장자 자동 숨김:** SQLite 기반 카탈로그와 썸네일/시트 데이터를 macOS에서는 Finder 더블클릭으로 열리는 단일 `.wcat` 패키지로, Windows/Linux에서는 일반 디렉토리 구조로 완벽 호환되게 관리합니다. macOS에서 `.wcat` 패키지를 생성하거나 열 때 Foundation `NSURLExtensionHiddenKey`를 적용해 Finder 확장자를 자동으로 숨깁니다.
 - **Lightroom 스타일 다중 카탈로그 스위처:** 최근 카탈로그 전환, 신규 카탈로그 생성 및 유실 카탈로그 복구 런처를 제공합니다.
 - **아카이브 캘린더 뷰:** `YEAR` / `MONTH` / `GRID` 모드로 촬영 롤과 밀착 시트를 시간순으로 탐색합니다.
 - **실시간 `ARCHIVE STATS` 통계 인스펙터:** 총 롤/컷 수, Keep Rate, 월별 촬영 리듬(Monthly Rhythm) 스파크바, Top 필름·카메라·렌즈·현상소·장소 통계를 실시간 집계하며 항목 클릭 즉시 필터링합니다.
 
 ### Archival Export & Warmscan Live Receiver
 - **멀티스레드 고해상도 내보내기:** Rust 기반 병렬 렌더링으로 고속 무손실 **PNG**, **JPEG**, **Archival PDF** 출력을 지원하며 `Web 2400` / `Print 300 DPI` / `Archival 600 DPI` 프리셋과 실시간 진행률(Progress)을 제공합니다.
-- **Warmscan 라이브 수신 & Deep Link:** 내장 로컬 HTTP 서버(`127.0.0.1:47891`)로 Warmscan 스캔 결과를 실시간 수신하며, `warmsheet://import` Deep Link 및 CLI `--import` 연동을 지원합니다.
+- **Warmscan 라이브 수신 안정화 & Deep Link:** 내장 로컬 HTTP 서버(`127.0.0.1:47891`)로 `session_id` 기반 재연결 보호, 128MB Body 한도 상향, 대용량 파일 쓰기 경합 재시도 및 중복 컷 자동 무시 처리를 통해 Warmscan 스캔 결과를 안정적으로 실시간 수신하며, `warmsheet://import` Deep Link 및 CLI `--import` 연동을 지원합니다.
 
 ---
 
@@ -88,12 +93,12 @@ npx tauri build --debug --bundles app
 
 ---
 
-## CI / Windows Artifact 자동 빌드
+## CI / Windows Artifact 수동 빌드
 
-[`.github/workflows/windows-artifact.yml`](./.github/workflows/windows-artifact.yml) 워크플로우가 Windows 빌드와 테스트를 자동화합니다.
+[`.github/workflows/windows-artifact.yml`](./.github/workflows/windows-artifact.yml) 워크플로우가 Windows 빌드와 테스트를 지원합니다.
 
-- **트리거:** `main` 브랜치 푸시(`push`) 또는 GitHub Actions 탭에서의 수동 실행(`workflow_dispatch`)
-- **실행 환경:** `windows-latest` (Node.js 20 + Rust stable + Rust 캐시)
+- **트리거:** GitHub Actions 탭에서의 수동 실행(`workflow_dispatch`) 전용
+- **실행 환경:** `windows-latest` (Node.js 24 + Rust stable + Actions v6)
 - **수행 단계:**
   1. `npm ci`로 프론트엔드 의존성 설치
   2. `src-tauri`에서 Rust 단위 테스트(`cargo test`) 실행
@@ -119,7 +124,7 @@ WarmSheet는 외부 네트워크 없이도 동작하는 **오프라인/웹 겸�
 warmsheet/
 ├── .github/
 │   └── workflows/
-│       └── windows-artifact.yml    # Windows 테스트 · NSIS/Standalone EXE 자동 빌드 CI
+│       └── windows-artifact.yml    # Windows 테스트 · NSIS/Standalone EXE 수동 빌드 CI
 ├── public/
 │   ├── manual.html                 # 오프라인/웹 겸용 단일 HTML 사용자 매뉴얼
 │   └── splash-bg.jpg               # 다크룸 브랜드 스플래시 배경 이미지

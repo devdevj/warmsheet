@@ -5,6 +5,22 @@ All notable changes to **WarmSheet** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-27
+
+### Added
+
+- **Tail-Aligned Strip Cutting (`END` 모드 · 첫 줄 우측 정렬):** 뒤쪽부터 6컷/5컷 단위로 커팅하는 실제 암실/현상소 슬리빙 방식을 지원하며, 남은 첫 줄 스트립을 우측 끝선에 자동 정렬 (프리뷰 & PNG/JPEG/PDF 익스포트 1:1 일치).
+- **Optical Leader / Tail Burn Rebate Bleed (`AUTO` / `OFF` / `MANUAL`):** 롤의 첫 컷 좌측 또는 마지막 컷 우측의 빛샘(탄 구간)을 자동 감지해 위·아래 리베이트와 외곽 테두리까지 암실 밀착인화 톤과 웜 할레이션으로 자연스럽게 연결.
+- **macOS `.wcat` 자동 확장자 숨김:** macOS에서 `.wcat` 카탈로그 생성 및 열기 시 Foundation `NSURLExtensionHiddenKey`를 적용해 Finder에서 확장자를 깔끔하게 숨김.
+
+### Improved
+
+- **Warmscan 라이브 연동 안정화:** `session_id` 기반 재연결 시 기존 컷 증발 방지, Axum Body 제한 128MB 상향, 대용량 TIFF 파일 쓰기 경합 재시도 및 중복 컷 자동 무시 처리.
+
+### Fixed
+
+- **Windows CI & 크로스플랫폼 테스트 수정:** `file://` URL 경로 파싱 테스트의 Windows 호환성 수정 및 GitHub Actions Node.js 24 지원 버전(`@v6`) 업그레이드, 수동 실행(`workflow_dispatch`) 전용 전환.
+
 ## [0.1.0] - 2026-12-24
 
 Initial release of **WarmSheet — Standalone Analog Contact Sheet Studio**.

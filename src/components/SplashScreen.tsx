@@ -329,7 +329,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({
                 WARM<span className="accent">SHEET</span>
               </div>
               <div className="splash-sub">
-                35MM &amp; 120 CONTACT SHEET STUDIO · v0.1.0
+                35MM &amp; 120 CONTACT SHEET STUDIO · v0.2.0
               </div>
             </div>
 
@@ -516,7 +516,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({
                   <div className="splash-about-row">
                     <span className="splash-about-key">VERSION</span>
                     <span className="splash-about-val">
-                      <span>v0.1.0</span>
+                      <span>v0.2.0</span>
                       <span className="splash-about-sub">Tauri v2 · Rust + WebGL</span>
                     </span>
                   </div>

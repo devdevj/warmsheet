@@ -476,7 +476,7 @@ pub fn get_receiver_status(state: State<'_, Arc<AppState>>) -> ReceiverStatus {
     ReceiverStatus {
         listening,
         endpoint: format!("http://{WARMSCAN_BIND_ADDR}"),
-        version: "0.1.0".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
     }
 }
 
