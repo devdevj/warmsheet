@@ -7,7 +7,8 @@ pub mod presets;
 pub mod server;
 
 use crate::catalog::{
-    is_wcat_package_path, resolve_startup_catalog_status, DEFAULT_CATALOG_PACKAGE_NAME,
+    is_wcat_package_path, resolve_startup_catalog_status, strip_trailing_separators_str,
+    DEFAULT_CATALOG_PACKAGE_NAME,
 };
 use crate::commands::{import_manifest_file, switch_catalog_for_state};
 use crate::model::WsheetProject;
@@ -21,6 +22,7 @@ use tauri_plugin_deep_link::DeepLinkExt;
 
 pub struct AppState {
     pub project: Mutex<WsheetProject>,
+    pub unacked_live_frame_ids: Mutex<Vec<String>>,
     pub app_config_dir: PathBuf,
     pub cache_root_dir: PathBuf,
     pub default_parent_dir: PathBuf,
@@ -64,27 +66,13 @@ pub fn extract_manifest_from_url(raw_url: &str) -> Option<PathBuf> {
     None
 }
 
-fn strip_trailing_path_separators(path: PathBuf) -> PathBuf {
-    let s = path.to_string_lossy();
-    if s.len() <= 1 {
-        return path;
-    }
-    let trimmed = s.trim_end_matches(|c| c == '/' || c == '\\');
-    if trimmed.is_empty() {
-        path
-    } else if trimmed.len() == 2 && trimmed.ends_with(':') {
-        PathBuf::from(format!("{trimmed}\\"))
-    } else {
-        PathBuf::from(trimmed)
-    }
-}
-
 pub fn extract_wcat_from_url(raw_url: &str) -> Option<PathBuf> {
     let parsed = url::Url::parse(raw_url.trim()).ok()?;
     if parsed.scheme() != "file" {
         return None;
     }
-    let path = strip_trailing_path_separators(parsed.to_file_path().ok()?);
+    let raw_path = parsed.to_file_path().ok()?;
+    let path = PathBuf::from(strip_trailing_separators_str(&raw_path.to_string_lossy()));
     if is_wcat_package_path(&path) {
         Some(path)
     } else {
@@ -112,7 +100,7 @@ pub fn extract_wcat_from_args<I: IntoIterator<Item = String>>(args: I) -> Option
         if trimmed.contains("://") {
             continue;
         }
-        let candidate = strip_trailing_path_separators(PathBuf::from(trimmed));
+        let candidate = PathBuf::from(strip_trailing_separators_str(trimmed));
         if is_wcat_package_path(&candidate) {
             return Some(candidate);
         }
@@ -257,7 +245,6 @@ pub fn run() {
             }
         })
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_deep_link::init())
         .setup(|app| {
             let app_config_dir = app
@@ -280,6 +267,7 @@ pub fn run() {
 
             let state = Arc::new(AppState {
                 project: Mutex::new(WsheetProject::default()),
+                unacked_live_frame_ids: Mutex::new(Vec::new()),
                 app_config_dir,
                 cache_root_dir,
                 default_parent_dir: docs_root.clone(),
@@ -368,10 +356,8 @@ pub fn run() {
             commands::export_sheet_command,
             commands::detect_roll_burn_bleed,
             commands::get_receiver_status,
-            commands::import_manifest_command,
             commands::get_startup_catalog_status,
             commands::get_catalog_info,
-            commands::set_catalog_library_dir,
             commands::create_catalog_package,
             commands::open_catalog_package,
             commands::remove_recent_catalog,

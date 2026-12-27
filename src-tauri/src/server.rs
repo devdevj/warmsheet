@@ -49,6 +49,7 @@ fn normalize_non_empty(opt: Option<&str>) -> Option<String> {
 fn apply_session_start_locked(
     proj: &mut WsheetProject,
     active_session_id: &mut Option<String>,
+    unacked_live_frame_ids: &mut Vec<String>,
     payload: &WarmscanSessionPayload,
 ) -> SessionStartOutcome {
     let req_session_id = normalize_non_empty(payload.session_id.as_deref());
@@ -65,6 +66,7 @@ fn apply_session_start_locked(
         let mut next = WsheetProject::default();
         apply_session_metadata(&mut next, payload);
         *proj = next;
+        unacked_live_frame_ids.clear();
     } else {
         apply_session_metadata(proj, payload);
     }
@@ -107,6 +109,7 @@ fn find_duplicate_frame<'a>(
 
 fn commit_ingested_frame_locked(
     proj: &mut WsheetProject,
+    unacked_live_frame_ids: &mut Vec<String>,
     mut frame: FrameItem,
     explicit_filename: Option<&str>,
     explicit_frame_number: Option<&str>,
@@ -136,9 +139,16 @@ fn commit_ingested_frame_locked(
 
     proj.frames.push(frame.clone());
     proj.recompute_stats();
+    let committed_frame = proj.frames.last().cloned().unwrap_or(frame);
+    if !unacked_live_frame_ids
+        .iter()
+        .any(|existing_id| existing_id == &committed_frame.id)
+    {
+        unacked_live_frame_ids.push(committed_frame.id.clone());
+    }
 
     IngestCommitOutcome::Inserted {
-        frame,
+        frame: committed_frame,
         project: proj.clone(),
     }
 }
@@ -180,7 +190,12 @@ async fn session_start_handler(
             .active_warmscan_session_id
             .lock()
             .map_err(|_| internal_err("Failed acquiring session lock"))?;
-        apply_session_start_locked(&mut proj, &mut active_sid, &payload)
+        let mut unacked = ctx
+            .state
+            .unacked_live_frame_ids
+            .lock()
+            .map_err(|_| internal_err("Failed acquiring unacked live frame lock"))?;
+        apply_session_start_locked(&mut proj, &mut active_sid, &mut unacked, &payload)
     };
 
     let _ = ctx.app.emit("warmsheet://session-started", &outcome.project);
@@ -263,8 +278,14 @@ async fn ingest_handler(
             .project
             .lock()
             .map_err(|_| internal_err("Failed acquiring project lock"))?;
+        let mut unacked = ctx
+            .state
+            .unacked_live_frame_ids
+            .lock()
+            .map_err(|_| internal_err("Failed acquiring unacked live frame lock"))?;
         commit_ingested_frame_locked(
             &mut proj,
+            &mut unacked,
             frame.clone(),
             explicit_filename.as_deref(),
             explicit_frame_number.as_deref(),
@@ -447,11 +468,13 @@ mod tests {
     fn session_start_preserves_cuts_by_default_and_on_same_session_reconnect() {
         let mut proj = WsheetProject::default();
         let mut active_sid = None;
+        let mut unacked = Vec::new();
 
         // Initial session start
         let initial = apply_session_start_locked(
             &mut proj,
             &mut active_sid,
+            &mut unacked,
             &make_session_payload(Some("sess-001"), Some(true), Some("ROLL A")),
         );
         assert!(!initial.resumed);
@@ -460,49 +483,57 @@ mod tests {
 
         proj.frames
             .push(make_frame("f1", Some("/tmp/scan_01.jpg"), "scan_01.jpg"));
+        unacked.push("f1".to_string());
         proj.recompute_stats();
         assert_eq!(proj.cut_count, 1);
 
-        // Reconnect with same session_id AND explicit clear_existing=true -> MUST NOT clear cuts
+        // Reconnect with same session_id AND explicit clear_existing=true -> MUST NOT clear cuts or unacked IDs
         let reconnect = apply_session_start_locked(
             &mut proj,
             &mut active_sid,
+            &mut unacked,
             &make_session_payload(Some("sess-001"), Some(true), Some("ROLL A UPDATED")),
         );
         assert!(reconnect.resumed);
         assert_eq!(reconnect.session_id.as_deref(), Some("sess-001"));
         assert_eq!(proj.cut_count, 1);
+        assert_eq!(unacked, vec!["f1".to_string()]);
         assert_eq!(proj.roll_title, "ROLL A UPDATED");
 
         // Reconnect without clear_existing (defaults to false) and different/no session_id -> preserves cuts
         let default_keep = apply_session_start_locked(
             &mut proj,
             &mut active_sid,
+            &mut unacked,
             &make_session_payload(None, None, Some("ROLL A KEEP")),
         );
         assert!(default_keep.resumed);
         assert_eq!(default_keep.session_id.as_deref(), Some("sess-001"));
         assert_eq!(proj.cut_count, 1);
+        assert_eq!(unacked, vec!["f1".to_string()]);
 
         // Explicit new session with different session_id and clear_existing=true -> clears cleanly
         let fresh = apply_session_start_locked(
             &mut proj,
             &mut active_sid,
+            &mut unacked,
             &make_session_payload(Some("sess-002"), Some(true), Some("ROLL B")),
         );
         assert!(!fresh.resumed);
         assert_eq!(fresh.session_id.as_deref(), Some("sess-002"));
         assert_eq!(proj.cut_count, 0);
+        assert!(unacked.is_empty());
         assert_eq!(proj.roll_title, "ROLL B");
     }
 
     #[test]
     fn commit_ingested_frame_deduplicates_and_assigns_final_concurrent_indices() {
         let mut proj = WsheetProject::default();
+        let mut unacked = Vec::new();
 
         // First file-based ingest
         let f1 = make_frame("id-1", Some("/scans/cut_01.jpg"), "cut_01.jpg");
-        match commit_ingested_frame_locked(&mut proj, f1, Some("cut_01.jpg"), None) {
+        match commit_ingested_frame_locked(&mut proj, &mut unacked, f1, Some("cut_01.jpg"), None) {
             IngestCommitOutcome::Inserted { frame, project } => {
                 assert_eq!(frame.index, 0);
                 assert_eq!(frame.frame_number, "1");
@@ -510,10 +541,17 @@ mod tests {
             }
             IngestCommitOutcome::Duplicate { .. } => panic!("first frame should be inserted"),
         }
+        assert_eq!(unacked, vec!["id-1".to_string()]);
 
         // Retried identical file_path -> duplicate
         let f1_retry = make_frame("id-1-dup", Some("/scans/cut_01.jpg"), "cut_01.jpg");
-        match commit_ingested_frame_locked(&mut proj, f1_retry, Some("cut_01.jpg"), None) {
+        match commit_ingested_frame_locked(
+            &mut proj,
+            &mut unacked,
+            f1_retry,
+            Some("cut_01.jpg"),
+            None,
+        ) {
             IngestCommitOutcome::Duplicate {
                 existing,
                 cut_count,
@@ -523,10 +561,11 @@ mod tests {
             }
             IngestCommitOutcome::Inserted { .. } => panic!("duplicate file_path must be skipped"),
         }
+        assert_eq!(unacked, vec!["id-1".to_string()]);
 
         // Concurrent second frame built with stale index=0 / frame_number="1" -> finalized to index=1 / "2"
         let f2 = make_frame("id-2", Some("/scans/cut_02.jpg"), "cut_02.jpg");
-        match commit_ingested_frame_locked(&mut proj, f2, Some("cut_02.jpg"), None) {
+        match commit_ingested_frame_locked(&mut proj, &mut unacked, f2, Some("cut_02.jpg"), None) {
             IngestCommitOutcome::Inserted { frame, project } => {
                 assert_eq!(frame.index, 1);
                 assert_eq!(frame.frame_number, "2");
@@ -534,10 +573,17 @@ mod tests {
             }
             IngestCommitOutcome::Duplicate { .. } => panic!("second distinct frame should insert"),
         }
+        assert_eq!(unacked, vec!["id-1".to_string(), "id-2".to_string()]);
 
         // Base64 ingest without file_path (deduplicated by filename)
         let f3 = make_frame("id-3", None, "live_b64_03.jpg");
-        match commit_ingested_frame_locked(&mut proj, f3, Some("live_b64_03.jpg"), Some("3A")) {
+        match commit_ingested_frame_locked(
+            &mut proj,
+            &mut unacked,
+            f3,
+            Some("live_b64_03.jpg"),
+            Some("3A"),
+        ) {
             IngestCommitOutcome::Inserted { frame, project } => {
                 assert_eq!(frame.index, 2);
                 assert_eq!(frame.frame_number, "3A");
@@ -545,10 +591,19 @@ mod tests {
             }
             IngestCommitOutcome::Duplicate { .. } => panic!("base64 frame should insert"),
         }
+        assert_eq!(
+            unacked,
+            vec!["id-1".to_string(), "id-2".to_string(), "id-3".to_string()]
+        );
 
         let f3_retry = make_frame("id-3-dup", None, "live_b64_03.jpg");
-        match commit_ingested_frame_locked(&mut proj, f3_retry, Some("live_b64_03.jpg"), Some("3A"))
-        {
+        match commit_ingested_frame_locked(
+            &mut proj,
+            &mut unacked,
+            f3_retry,
+            Some("live_b64_03.jpg"),
+            Some("3A"),
+        ) {
             IngestCommitOutcome::Duplicate {
                 existing,
                 cut_count,
@@ -560,5 +615,9 @@ mod tests {
                 panic!("duplicate base64 filename must be skipped")
             }
         }
+        assert_eq!(
+            unacked,
+            vec!["id-1".to_string(), "id-2".to_string(), "id-3".to_string()]
+        );
     }
 }

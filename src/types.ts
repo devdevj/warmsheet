@@ -509,7 +509,7 @@ export function truncateDateNote(raw: string | null | undefined, maxChars = 18):
   return `${chars.slice(0, Math.max(0, maxChars - 1)).join("")}…`;
 }
 
-function deterministicSeedFromString(s: string): number {
+export function deterministicSeedFromString(s: string): number {
   let h = 2166136261 >>> 0;
   for (let i = 0; i < s.length; i++) {
     h ^= s.charCodeAt(i);
@@ -807,4 +807,55 @@ export function hash32(x: number): number {
 
 export function hashUnit(seed: number): number {
   return (hash32(seed) & 0x00ffffff) / 16777215;
+}
+
+/** Formats a Date in the user's local timezone as YYYY-MM-DD (avoids UTC day-shift in KST mornings). */
+export function formatLocalIsoDate(d: Date = new Date()): string {
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+/** Returns true when a keyboard event is part of an active IME composition (including macOS WKWebView keyCode 229). */
+export function isImeComposing(
+  e: { isComposing?: boolean; keyCode?: number; nativeEvent?: { isComposing?: boolean; keyCode?: number } },
+): boolean {
+  const native = e.nativeEvent ?? e;
+  return Boolean(native.isComposing || e.isComposing || native.keyCode === 229 || e.keyCode === 229);
+}
+
+/** Validates a user-entered .wcat catalog name across macOS & Windows filesystems. */
+export function validateCatalogName(rawName: string): string | null {
+  // eslint-disable-next-line no-control-regex
+  if (/[/\\:<>?"|*\x00-\x1f]/.test(rawName)) {
+    return '카탈로그 이름에 / \\ : < > ? " | * 문자는 사용할 수 없습니다.';
+  }
+  const trimmed = rawName.trim();
+  if (!trimmed) return null;
+  if (
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.toLowerCase() === ".wcat" ||
+    /[. ]$/.test(rawName)
+  ) {
+    return "유효한 카탈로그 이름을 입력하세요.";
+  }
+  return null;
+}
+
+/** Builds a preview path `<location>/<name>.wcat` for catalog creation UIs. */
+export function formatCatalogPackagePreview(
+  location: string,
+  rawName: string,
+  fallbackName = "WarmSheet Library",
+): string {
+  const trimmedName = rawName.trim();
+  const baseName = trimmedName || fallbackName;
+  const pkgName = baseName.toLowerCase().endsWith(".wcat") ? baseName : `${baseName}.wcat`;
+  const cleanDir = location.trim();
+  if (!cleanDir) return pkgName;
+  const withoutTrailing = cleanDir.length > 1 ? cleanDir.replace(/[/\\]+$/, "") : cleanDir;
+  if (withoutTrailing === "/") return `/${pkgName}`;
+  return `${withoutTrailing}/${pkgName}`;
 }

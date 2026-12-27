@@ -2,7 +2,7 @@
 
 > **WarmSheet — Standalone Analog Contact Sheet Studio**
 
-[![Version](https://img.shields.io/badge/version-0.2.0-c88a4b?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.2.1-c88a4b?style=flat-square)](./CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-2a2a2e?style=flat-square)](#개발--빌드-방법)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white)](https://v2.tauri.app/)
 [![Rust](https://img.shields.io/badge/Rust-stable-ce422b?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)

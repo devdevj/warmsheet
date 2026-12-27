@@ -20,6 +20,7 @@ interface LoupeOverlayProps {
   frames: FrameItem[];
   hoveredFrameId: string | null;
   cursorRef: React.MutableRefObject<LoupeCursorState>;
+  layoutKey?: string;
 }
 
 const LOUPE_DIAMETER = 240;
@@ -427,10 +428,18 @@ function createProgram(
   fragSrc: string,
 ): WebGLProgram | null {
   const vs = compileShader(gl, gl.VERTEX_SHADER, vertSrc);
+  if (!vs) return null;
   const fs = compileShader(gl, gl.FRAGMENT_SHADER, fragSrc);
-  if (!vs || !fs) return null;
+  if (!fs) {
+    gl.deleteShader(vs);
+    return null;
+  }
   const prog = gl.createProgram();
-  if (!prog) return null;
+  if (!prog) {
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    return null;
+  }
   gl.attachShader(prog, vs);
   gl.attachShader(prog, fs);
   gl.linkProgram(prog);
@@ -507,19 +516,31 @@ async function clampBitmap(bitmap: ImageBitmap, maxDim: number): Promise<ImageBi
 async function loadBitmapFromCandidates(
   urls: string[],
   maxDim: number,
+  signal?: AbortSignal,
 ): Promise<{
   bitmap: ImageBitmap;
   url: string;
 } | null> {
   for (const url of urls) {
+    if (signal?.aborted) return null;
     try {
-      const resp = await fetch(url);
+      const resp = await fetch(url, signal ? { signal } : undefined);
       if (!resp.ok) continue;
       const blob = await resp.blob();
+      if (signal?.aborted) return null;
       const rawBitmap = await createImageBitmap(blob);
+      if (signal?.aborted) {
+        rawBitmap.close();
+        return null;
+      }
       const bitmap = await clampBitmap(rawBitmap, maxDim);
+      if (signal?.aborted) {
+        bitmap.close();
+        return null;
+      }
       return { bitmap, url };
     } catch {
+      if (signal?.aborted) return null;
       // Fallback to next candidate (e.g., if 16-bit TIFF isn't browser-decodable)
     }
   }
@@ -560,6 +581,7 @@ export const LoupeOverlay: React.FC<LoupeOverlayProps> = ({
   frames,
   hoveredFrameId,
   cursorRef,
+  layoutKey,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -597,6 +619,7 @@ export const LoupeOverlay: React.FC<LoupeOverlayProps> = ({
   const preloadBusyRef = useRef(false);
   const textureVersionRef = useRef(0);
   const sessionIdRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   // Idle render skipping state
   const lastRenderKeyRef = useRef<RenderStateKey | null>(null);
@@ -610,6 +633,36 @@ export const LoupeOverlay: React.FC<LoupeOverlayProps> = ({
       map.set(frames[i].id, { frame: frames[i], arrIdx: i });
     }
     framesMapRef.current = map;
+
+    const st = glStateRef.current;
+    if (st) {
+      let deletedAny = false;
+      for (const [fid, entry] of st.cache.entries()) {
+        if (!map.has(fid)) {
+          st.gl.deleteTexture(entry.tex);
+          st.cache.delete(fid);
+          deletedAny = true;
+        }
+      }
+      if (deletedAny) {
+        textureVersionRef.current += 1;
+      }
+    }
+
+    const pq = preloadQueueRef.current;
+    for (let i = pq.length - 1; i >= 0; i--) {
+      if (!map.has(pq[i].frameId)) {
+        pq.splice(i, 1);
+      }
+    }
+
+    const uq = uploadQueueRef.current;
+    for (let i = uq.length - 1; i >= 0; i--) {
+      if (!map.has(uq[i].frameId)) {
+        uq[i].bitmap.close();
+        uq.splice(i, 1);
+      }
+    }
   }, [frames]);
 
   const propsRef = useRef({
@@ -699,7 +752,7 @@ export const LoupeOverlay: React.FC<LoupeOverlayProps> = ({
     };
   }, [active, rebuildGateRects]);
 
-  // Rebuild cached gate rects after render whenever frames, cols, or format change
+  // Rebuild cached gate rects after render whenever frames, cols, format, or layoutKey change
   useEffect(() => {
     if (!active) return;
     const raf = window.requestAnimationFrame(() => {
@@ -714,13 +767,17 @@ export const LoupeOverlay: React.FC<LoupeOverlayProps> = ({
       rebuildGateRects();
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [active, frames, cols, format, rebuildGateRects]);
+  }, [active, frames, cols, format, layoutKey, rebuildGateRects]);
 
   // Initialize WebGL2 (falling back to WebGL1, or CSS fallback if both fail)
   useEffect(() => {
     if (!active) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
+
+    abortControllerRef.current?.abort();
+    const sessionAbort = new AbortController();
+    abortControllerRef.current = sessionAbort;
 
     sessionIdRef.current += 1;
     lastRenderKeyRef.current = null;
@@ -745,6 +802,10 @@ export const LoupeOverlay: React.FC<LoupeOverlayProps> = ({
     }
 
     if (!gl) {
+      sessionAbort.abort();
+      if (abortControllerRef.current === sessionAbort) {
+        abortControllerRef.current = null;
+      }
       setWebglReady(false);
       return;
     }
@@ -755,6 +816,10 @@ export const LoupeOverlay: React.FC<LoupeOverlayProps> = ({
       isGl2 ? FRAG_SRC_GL2 : FRAG_SRC_GL1,
     );
     if (!program) {
+      sessionAbort.abort();
+      if (abortControllerRef.current === sessionAbort) {
+        abortControllerRef.current = null;
+      }
       setWebglReady(false);
       return;
     }
@@ -827,6 +892,10 @@ export const LoupeOverlay: React.FC<LoupeOverlayProps> = ({
 
     return () => {
       sessionIdRef.current += 1;
+      sessionAbort.abort();
+      if (abortControllerRef.current === sessionAbort) {
+        abortControllerRef.current = null;
+      }
 
       // Close all queued ImageBitmaps to prevent memory leaks
       for (const item of uploadQueueRef.current) {
@@ -975,10 +1044,11 @@ export const LoupeOverlay: React.FC<LoupeOverlayProps> = ({
 
       const decodeMaxDim = Math.min(cur.maxTexSize, MAX_DECODE_DIM);
       const sessionId = sessionIdRef.current;
+      const signal = abortControllerRef.current?.signal;
       cur.inflight.add(tKey);
 
-      void loadBitmapFromCandidates(urls, decodeMaxDim).then((loaded) => {
-        if (sessionId !== sessionIdRef.current) {
+      void loadBitmapFromCandidates(urls, decodeMaxDim, signal).then((loaded) => {
+        if (signal?.aborted || sessionId !== sessionIdRef.current) {
           loaded?.bitmap.close();
           return;
         }
@@ -989,6 +1059,16 @@ export const LoupeOverlay: React.FC<LoupeOverlayProps> = ({
           return;
         }
         st.inflight.delete(tKey);
+
+        const currentLookup = framesMapRef.current.get(frame.id);
+        if (!currentLookup || frameSourceKey(currentLookup.frame) !== sourceKey) {
+          loaded?.bitmap.close();
+          if (isPreloadWorker) {
+            preloadBusyRef.current = false;
+            pumpPreloadQueue();
+          }
+          return;
+        }
 
         if (loaded) {
           enqueueUpload({
@@ -1156,6 +1236,13 @@ export const LoupeOverlay: React.FC<LoupeOverlayProps> = ({
         }
       }
       const [item] = q.splice(pickIdx, 1);
+
+      const currentLookup = framesMapRef.current.get(item.frameId);
+      if (!currentLookup || frameSourceKey(currentLookup.frame) !== item.sourceKey) {
+        item.bitmap.close();
+        pumpPreloadQueue();
+        return;
+      }
 
       const prev = cur.cache.get(item.frameId);
       if (prev && prev.sourceKey === item.sourceKey && prev.tier === "full" && item.tier === "preview") {

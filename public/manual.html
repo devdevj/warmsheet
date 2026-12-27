@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark" />
-  <title>WarmSheet Manual · ISO 1007 · v0.2.0</title>
+  <title>WarmSheet Manual · ISO 1007 · v0.2.1</title>
   <style>
     :root {
       --bg-canvas: #111012;
@@ -1254,7 +1254,7 @@
     <div class="header-bar">
       <div class="header-brand">
         <span class="brand-sq" aria-hidden="true"></span>
-        <span class="rebate-title">WARMSHEET MANUAL <span class="rebate-sep">·</span> ISO 1007 <span class="rebate-sep">·</span> v0.2.0</span>
+        <span class="rebate-title">WARMSHEET MANUAL <span class="rebate-sep">·</span> ISO 1007 <span class="rebate-sep">·</span> v0.2.1</span>
         <span class="rebate-meta">OFFLINE CONTACT SHEET LAB GUIDE</span>
       </div>
       <div class="header-right">
@@ -1332,9 +1332,9 @@
           <ul class="toc-sublist">
             <li><a href="#sec-2-1" class="toc-sublink">임포트 &amp; 대용량 16-bit TIFF</a></li>
             <li><a href="#sec-2-2" class="toc-sublink">필름 포맷 &amp; ISO 물리 규격</a></li>
-            <li><a href="#sec-2-3" class="toc-sublink">유연한 컷 수 &amp; 끊긴 스트립</a></li>
-            <li><a href="#sec-2-4" class="toc-sublink">43종 내장 프리셋 &amp; JSON</a></li>
-            <li><a href="#sec-2-5" class="toc-sublink">서페이스, 라이트박스 &amp; 텍스처</a></li>
+            <li><a href="#sec-2-3" class="toc-sublink">유연한 컷 수 &amp; STRIP CUT</a></li>
+            <li><a href="#sec-2-4" class="toc-sublink">43종 프리셋 &amp; + CUSTOM</a></li>
+            <li><a href="#sec-2-5" class="toc-sublink">서페이스, BURN &amp; 텍스처</a></li>
           </ul>
         </div>
 
@@ -1403,7 +1403,7 @@
           <span>//</span>
           <span>ISO 1007 · ISO 732</span>
           <span>//</span>
-          <span>v0.2.0</span>
+          <span>v0.2.1</span>
         </div>
         <h1 class="hero-title">아날로그 필름 밀착 시트 &amp; 카탈로그 아카이브 가이드</h1>
         <p class="hero-desc">
@@ -1652,7 +1652,7 @@
           id="sec-2-2"
           data-search-item
           data-chapter-ref="ch-02"
-          data-keywords="필름 포맷 iso 1007 iso 732 135 35mm 36x24 xpan 65x24 파노라마 스프로켓 dx 바코드 2트랙 콤 comb rgb 컬러 패치 120 중형 6x4.5 6x6 6x7 6x9 6x12 6x17 레이아웃"
+          data-keywords="필름 포맷 iso 1007 iso 732 135 35mm 36x24 xpan 65x24 3x7 3x4 파노라마 스프로켓 dx 바코드 2트랙 콤 comb rgb 컬러 패치 120 중형 6x4.5 6x6 6x7 70x56 6x9 6x12 1x6 6x17 1x4 레이아웃"
         >
           <div class="section-header">
             <div class="section-title-group">
@@ -1666,7 +1666,7 @@
             </div>
           </div>
           <p>
-            모든 스트립의 폭, 프레임 간격(2mm), 스프로켓 천공 비율, 리베이트 문자 배치는 실제 필름 국제 규격(ISO 1007 · ISO 732)을 기준으로 밀리미터 단위 비례 렌더링됩니다.
+            모든 스트립의 폭, 프레임 간격(135 표준 2mm · XPan 1.5mm · 120 중형 3.8mm), 스프로켓 천공 비율, 리베이트 문자 배치는 실제 필름 국제 규격(ISO 1007 · ISO 732)을 기준으로 밀리미터 단위 비례 렌더링됩니다.
           </p>
           <div class="table-wrap">
             <table class="lab-table">
@@ -1682,18 +1682,18 @@
                 <tr>
                   <td><code>135</code> (35mm 표준)</td>
                   <td class="mono">36 × 24 mm</td>
-                  <td class="mono">6×6 (36) · 5×7 (35) · 6×4 (24)</td>
-                  <td>ISO 1007 실물 스프로켓, 2트랙 콤(Comb) DX 바코드, RGB/컬러 패치</td>
+                  <td class="mono">6×6 (36컷) · 5×7 (35컷) · 6×4 (24컷)</td>
+                  <td>ISO 1007 실물 스프로켓(8공/컷), 2트랙 콤(Comb) DX 바코드, RGB/컬러 패치</td>
                 </tr>
                 <tr>
                   <td><code>135 XPan</code> 파노라마</td>
                   <td class="mono">65 × 24 mm</td>
-                  <td class="mono">스트립당 3컷 (3×6 등)</td>
-                  <td>35mm 스프로켓 유지, 2.7:1 초광각 파노라마 실물 피치</td>
+                  <td class="mono">3×7 (21컷) · 3×4 (12컷)</td>
+                  <td>35mm 스프로켓 유지(14공/컷), 2.7:1 초광각 파노라마 실물 피치</td>
                 </tr>
                 <tr>
                   <td><code>120 6×4.5</code></td>
-                  <td class="mono">56 × 41.5 mm</td>
+                  <td class="mono">41.5 × 56 mm</td>
                   <td class="mono">4 × 4 (16컷)</td>
                   <td>ISO 732 120 중형 베이스, 리베이트 프레임 넘버 &amp; 화살표</td>
                 </tr>
@@ -1705,26 +1705,26 @@
                 </tr>
                 <tr>
                   <td><code>120 6×7</code></td>
-                  <td class="mono">56 × 69.5 mm</td>
+                  <td class="mono">70 × 56 mm</td>
                   <td class="mono">2 × 5 (10컷)</td>
                   <td>Mamiya 7 / Pentax 67 / RB67 표준 비율</td>
                 </tr>
                 <tr>
                   <td><code>120 6×9</code></td>
-                  <td class="mono">56 × 84 mm</td>
+                  <td class="mono">84 × 56 mm</td>
                   <td class="mono">2 × 4 (8컷)</td>
                   <td>3:2 클래식 중형 파노라마 규격</td>
                 </tr>
                 <tr>
                   <td><code>120 6×12</code></td>
-                  <td class="mono">56 × 112 mm</td>
-                  <td class="mono">1 × 4 (4컷)</td>
+                  <td class="mono">112 × 56 mm</td>
+                  <td class="mono">1 × 6 (6컷)</td>
                   <td>2:1 중형 와이드 파노라마 스트립</td>
                 </tr>
                 <tr>
                   <td><code>120 6×17</code></td>
-                  <td class="mono">56 × 168 mm</td>
-                  <td class="mono">1 × 3 (3컷)</td>
+                  <td class="mono">168 × 56 mm</td>
+                  <td class="mono">1 × 4 (4컷)</td>
                   <td>3:1 초대형 중형 파노라마 (Linhof Technorama / Fuji G617)</td>
                 </tr>
               </tbody>
@@ -1737,31 +1737,33 @@
           id="sec-2-3"
           data-search-item
           data-chapter-ref="ch-02"
-          data-keywords="컷 수 cuts auto 1~120 퀵 프리셋 끊긴 스트립 truncated film strip 자동 확장 스캐너 유입 빈 시트 가이드"
+          data-keywords="컷 수 cuts auto 1~120 퀵 프리셋 끊긴 스트립 truncated film strip strip cut start end 앞부터 뒤부터 첫 줄 우측 정렬 슬리빙 자동 확장 스캐너 유입 빈 시트 가이드"
         >
           <div class="section-header">
             <div class="section-title-group">
               <span class="sec-index">02.3</span>
-              <h3 class="section-title">유연한 컷 수(<code>CUTS</code>) &amp; 끊긴(Truncated) 필름 스트립</h3>
+              <h3 class="section-title">유연한 컷 수(<code>CUTS</code>), 끊긴 스트립 &amp; <code>STRIP CUT</code> 정렬</h3>
             </div>
             <div class="tag-row">
-              <span class="tag amber">AUTO</span>
-              <span class="tag">1–120 CUTS</span>
+              <span class="tag amber">AUTO · 1–120 CUTS</span>
+              <span class="tag">STRIP CUT: START / END</span>
             </div>
           </div>
           <ul class="lab-list">
             <li>
-              <strong>기본 <code>AUTO</code> 모드:</strong>
-              임포트된 실제 프레임 수에 맞춰 총 슬롯과 스트립 수를 자동 계산합니다. 아직 이미지가 없는 빈 시트에서는 선택한 포맷의 표준 컷 수로 가이드를 표시합니다.
+              <strong>기본 <code>AUTO</code> 모드 &amp; 직접 지정 (<code>1~120</code>):</strong>
+              <code>AUTO</code>에서는 임포트된 실제 프레임 수에 맞춰 총 슬롯과 스트립 수를 자동 계산합니다(빈 시트에서는 포맷 표준 가이드 표시).
+              37·38컷 보너스 컷이 나온 35mm 롤, 벌크 로딩 롤, 하프롤 등 원하는 총 컷 수를 포맷별 퀵 프리셋 버튼이나 숫자 입력으로 자유롭게 고정할 수 있습니다.
             </li>
             <li>
-              <strong>포맷별 퀵 프리셋 &amp; 직접 입력 (<code>1~120</code>):</strong>
-              37·38컷 보너스 컷이 나온 35mm 롤, 벌크 로딩 롤, 하프롤 등 원하는 총 컷 수를 버튼이나 숫자 입력으로 자유롭게 고정할 수 있습니다.
+              <strong><code>STRIP CUT</code> (<code>START</code> 앞부터 / <code>END</code> 뒤부터 · 첫 줄 우측 정렬):</strong>
+              <code>START (앞부터)</code>는 1번 컷부터 스트립 열 수만큼 채우고 남은 자투리 스트립을 <strong>마지막 줄 좌측</strong>에 배치합니다.
+              <code>END (뒤부터)</code>를 선택하면 실제 현상소/암실 네거티브 슬리빙 방식처럼 마지막 컷부터 6컷·5컷 단위로 커팅하고, 남은 짧은 앞 스트립을 <strong>첫 줄 우측 끝선에 자동 정렬</strong>합니다.
             </li>
             <li>
               <strong>끊긴(Truncated) 필름 스트립 1:1 렌더링:</strong>
-              마지막 스트립의 컷 수가 풀 스트립보다 적으면(예: 38컷 중 마지막 줄 2컷) 빈 검정 공간을 억지로 채우지 않고,
-              <strong>실제 가위로 재단한 것처럼 오른쪽 끝이 깔끔하게 잘린 스트립</strong>으로 화면과 Export 모두 1:1 동일하게 렌더링합니다. Warmscan으로 새 프레임이 유입되면 스트립이 실시간으로 자동 확장됩니다.
+              풀 스트립보다 컷 수가 적은 줄(예: 38컷 중 자투리 2컷)은 빈 검정 공간을 억지로 채우지 않고,
+              <strong>실제 가위로 재단한 것처럼 끝단이 깔끔하게 잘린 스트립</strong>으로 스튜디오 화면과 PNG/JPEG/PDF Export 모두 1:1 동일하게 렌더링합니다. Warmscan으로 새 프레임이 유입되면 스트립이 실시간으로 자동 확장됩니다.
             </li>
           </ul>
         </article>
@@ -1771,24 +1773,34 @@
           id="sec-2-4"
           data-search-item
           data-chapter-ref="ch-02"
-          data-keywords="43종 필름 프리셋 커스텀 json color negative 26 color positive e-6 4 black white 13 kodak portra gold ektar vision3 tri-x tmax fuji superia velvia provia acros ilford hp5 fp4 delta cinestill rollei adox blank rebate 리베이트"
+          data-keywords="43종 필름 프리셋 + custom 인앱 커스텀 프리셋 생성 모달 json color negative 26 color positive e-6 4 black white 13 kodak portra gold ektar vision3 tri-x tmax fuji superia velvia provia acros ilford hp5 fp4 delta cinestill rollei adox aerocolor aviphot blank rebate 블랭크 리베이트 번호 표시 폴백 라벨 ks bh-1866 keykode"
         >
           <div class="section-header">
             <div class="section-title-group">
               <span class="sec-index">02.4</span>
-              <h3 class="section-title">43종 내장 필름 프리셋 + 커스텀 JSON 프리셋 &amp; <code>BLANK REBATE</code></h3>
+              <h3 class="section-title">43종 내장 필름 프리셋, 인앱 <code>+ CUSTOM</code> 모달 &amp; 블랭크 리베이트</h3>
             </div>
             <div class="tag-row">
               <span class="tag amber">43 BUILT-IN</span>
-              <span class="tag">CUSTOM JSON</span>
+              <span class="tag">+ CUSTOM MODAL</span>
               <span class="tag">BLANK REBATE</span>
             </div>
           </div>
           <p>
-            각 프리셋은 실제 필름 스톡의 <strong>베이스 색조, 에지 리베이트 폰트/문구, 프레임 넘버링 스타일, DX 바코드 코드</strong>를 고유하게 재현합니다.
-            외부 JSON 프리셋을 불러와 Fuji Pro 400H, Ilford XP2, Fomapan 등 사용자만의 커스텀 스톡을 무제한 추가할 수 있으며,
-            <code>BLANK REBATE</code> 토글을 켜면 리베이트 글자와 코드를 깔끔하게 숨겨 미니멀한 베이스만 남길 수 있습니다.
+            각 프리셋은 실제 필름 스톡의 <strong>베이스 색조, 에지 리베이트 폰트/문구, 프레임 넘버링 스타일, DX 바코드/Keykode, 컬러 패치</strong>를 고유하게 재현합니다.
           </p>
+          <ul class="lab-list">
+            <li>
+              <strong>인앱 <code>+ CUSTOM</code> 프리셋 생성 모달:</strong>
+              <code>FILM</code> 탭 상단의 <code>+ CUSTOM</code> 버튼을 누르면 앱 내에서 바로 커스텀 필름 프리셋 생성 모달이 열립니다.
+              스톡 이름, 리베이트 마킹 문구, 세컨더리 코드, 카테고리(Color Negative / E-6 / B&amp;W), 베이스·텍스트 HEX 색상, 퍼포레이션(<code>KS</code> 스틸 / <code>BH-1866</code> 시네마), 바코드(<code>135 DX</code> / <code>Cinema Keykode</code> / <code>None</code>), 무인쇄 리베이트(<code>Blank Rebate Stock</code>) 여부를 지정해 즉시 저장·삭제할 수 있으며 JSON 프리셋으로 영구 보관됩니다.
+            </li>
+            <li>
+              <strong><code>블랭크 리베이트 번호 표시</code> (Aerocolor IV / Aviphot 폴백 라벨):</strong>
+              <strong>Kodak Aerocolor IV (2460)</strong>, <strong>Agfa Aviphot Pan 200</strong> 등 원래 공장 엣지 마킹이 없는 항공/특수 필름(또는 <code>Blank Rebate Stock</code>으로 생성한 커스텀 스톡)은 기본적으로 리베이트가 비어 있습니다.
+              <code>DARKROOM &amp; REBATE OPTIONS</code>의 <strong><code>블랭크 리베이트 번호 표시</code></strong> 토글을 켜면 프레임 식별을 위한 폴백 라벨과 프레임 번호를 리베이트에 표시합니다.
+            </li>
+          </ul>
 
           <div class="stock-group">
             <div class="stock-group-head">
@@ -1868,17 +1880,17 @@
           id="sec-2-5"
           data-search-item
           data-chapter-ref="ch-02"
-          data-keywords="서페이스 텍스처 contact print 09090b film base 오렌지 클리어 e-6 슬라이드 5000k 라이트박스 f2f0ea analog feel paper texture 파이버 매트 아크릴 스크래치 비네팅 plain 스탬프 숨김"
+          data-keywords="서페이스 텍스처 strip render mode contact print 09090b film base 오렌지 클리어 e-6 슬라이드 5000k 라이트박스 f2f0ea sheet surface darkroom black matte archival paper ece8de leader tail burn auto off manual feather halation 빛샘 리더 노광 할레이션 리베이트 블리드 analog feel paper texture 파이버 매트 아크릴 스크래치 비네팅 plain 스탬프 숨김"
         >
           <div class="section-header">
             <div class="section-title-group">
               <span class="sec-index">02.5</span>
-              <h3 class="section-title">서페이스 모드, 5000K 라이트박스 &amp; 물리 텍스처</h3>
+              <h3 class="section-title">서페이스 모드, <code>LEADER / TAIL BURN</code> &amp; 물리 텍스처</h3>
             </div>
             <div class="tag-row">
-              <span class="tag">CONTACT PRINT</span>
-              <span class="tag">FILM BASE</span>
-              <span class="tag amber">5000K LIGHTBOX</span>
+              <span class="tag">CONTACT PRINT / FILM BASE</span>
+              <span class="tag amber">LEADER / TAIL BURN</span>
+              <span class="tag">SHEET SURFACE</span>
             </div>
           </div>
           <div class="grid-3">
@@ -1887,27 +1899,36 @@
                 <span class="swatch contact"></span>
                 <span class="mini-box-title" style="margin:0;">CONTACT PRINT</span>
               </div>
-              <p>네거티브·흑백 기본값. 암실 RC/FB 인화지 위 밀착 인화를 재현하는 딥 블랙(<code>#09090b</code>) 배경입니다.</p>
+              <p>네거티브·흑백 기본 <code>STRIP RENDER MODE</code>. 암실 인화지 위 밀착 인화를 재현하는 딥 차콜 스트립입니다.</p>
             </div>
             <div class="mini-box">
               <div class="swatch-row">
                 <span class="swatch base"></span>
                 <span class="mini-box-title" style="margin:0;">FILM BASE</span>
               </div>
-              <p>필름 스톡 고유의 오렌지 마스크 또는 클리어 베이스 컬러로 리베이트를 전환해 원본 네거티브 감각을 살립니다.</p>
+              <p>필름 스톡 고유의 오렌지 마스크 또는 클리어 베이스 컬러와 발광 엣지 마킹으로 원본 필름 베이스 감각을 살립니다.</p>
             </div>
             <div class="mini-box">
               <div class="swatch-row">
                 <span class="swatch lightbox"></span>
                 <span class="mini-box-title" style="margin:0;">5000K LIGHTBOX</span>
               </div>
-              <p>E-6 슬라이드 필름 선택 시 <strong>5000K 표준 라이트박스</strong>(<code>#f2f0ea</code>)로 자동 전환되어 포지티브 투과광을 재현합니다.</p>
+              <p>E-6 슬라이드 필름 선택 시 <strong>5000K 표준 라이트박스</strong>로 자동 전환되어 포지티브 투과광을 재현합니다.</p>
             </div>
           </div>
           <ul class="lab-list">
-            <li><strong><code>ANALOG FEEL</code>:</strong> 각 필름 스트립에 미세한 기울기와 간격 편차를 더해 실제 암실 슬리브 위 손배치 느낌을 부여합니다.</li>
-            <li><strong><code>PAPER TEXTURE</code> (Darkroom Paper / Lightbox Texture):</strong> 인화지 모드에서는 다크룸 파이버 매트 인화지 질감을, 라이트박스 모드에서는 사용감 있는 아크릴 라이트박스의 미세 헤어라인 스크래치와 확산판 비네팅을 적용합니다. <strong>스튜디오 프리뷰와 고해상도 Export 결과가 1:1 일치</strong>합니다.</li>
-            <li><strong><code>PLAIN</code>:</strong> 우하단의 <code>WARMSHEET</code> 아카이브 스탬프를 숨겨 포트폴리오·출판용 클린 시트를 출력합니다.</li>
+            <li>
+              <strong><code>LEADER / TAIL BURN</code> (<code>AUTO</code> / <code>OFF</code> / <code>MANUAL</code>):</strong>
+              롤 첫 컷(<code>#1</code>) 좌측의 리더 노광(탄 구간)과 마지막 컷 우측의 테일 빛샘 구간을 위·아래 리베이트와 외곽 끝단까지 암실 밀착 인화 톤 및 웜 할레이션(Halation)으로 자연스럽게 이어 줍니다.
+              <code>AUTO</code>에서는 스캔 가장자리를 자동 분석해 감지 배지(<code>DETECTED</code>)로 알려주며, <code>MANUAL</code>에서는 <code>LEADER</code> · <code>TAIL</code> 폭(<code>0~85%</code>), <code>FEATHER</code>(<code>2~30%</code>), <code>HALATION</code>(<code>0~100%</code>)을 세밀하게 조절할 수 있습니다.
+            </li>
+            <li>
+              <strong><code>SHEET SURFACE</code> (<code>DARKROOM BLACK</code> / <code>MATTE ARCHIVAL PAPER</code>):</strong>
+              네거티브·흑백 시트의 바탕 대지를 클래식 암실 블랙(<code>#09090b</code>)과 따뜻한 매트 아카이벌 인화지(<code>#ece8de</code>) 사이에서 전환합니다(그리스 펜슬 및 노트 잉크 명도도 밝은 인화지에 맞춰 자동 보정).
+            </li>
+            <li><strong><code>ANALOG FEEL</code>:</strong> 각 필름 스트립에 미세한 기울기(<code>0.1°–0.3°</code>)와 간격 편차를 더해 실제 암실 슬리브 위 손배치 느낌을 부여합니다.</li>
+            <li><strong><code>DARKROOM PAPER TEXTURE</code>:</strong> 암실 블랙 대지에서는 파이버 매트 인화지 질감을, 밝은 인화지·라이트박스 대지에서는 사용감 있는 아크릴 라이트박스의 미세 헤어라인 스크래치와 확산판 비네팅을 적용합니다. <strong>스튜디오 프리뷰와 고해상도 Export 결과가 1:1 일치</strong>합니다.</li>
+            <li><strong><code>WARMSHEET CORNER STAMP</code> / <code>PLAIN</code>:</strong> 우하단의 <code>WARMSHEET</code> 아카이브 스탬프 표시 여부를 전환해 포트폴리오·출판용 클린 시트를 출력합니다.</li>
           </ul>
         </article>
       </section>
@@ -2592,7 +2613,7 @@
       </section>
 
       <footer class="manual-footer">
-        <span>WARMSHEET MANUAL · ISO 1007 · v0.2.0 · OFFLINE SINGLE-FILE EDITION</span>
+        <span>WARMSHEET MANUAL · ISO 1007 · v0.2.1 · OFFLINE SINGLE-FILE EDITION</span>
         <a href="#top" class="back-top-link">TOP ↑</a>
       </footer>
     </main>
@@ -2850,8 +2871,9 @@
       // Initialize first chapter highlight
       setActiveById('sec-1-1');
 
-      // Keyboard shortcuts: '/' to focus search, 'Escape' to clear search or close in-app modal
+      // Keyboard shortcuts: '/' to focus search, 'F1'/'?' or 'Escape' to close in-app modal
       document.addEventListener('keydown', function (e) {
+        if (e.isComposing || e.keyCode === 229) return;
         var activeTag = document.activeElement ? document.activeElement.tagName : '';
         var isTypingField = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
 
@@ -2859,6 +2881,14 @@
           e.preventDefault();
           searchInput.focus();
           searchInput.select();
+          return;
+        }
+
+        if ((e.key === 'F1' || e.key === '?') && !isTypingField && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          if (window.parent && window.parent !== window) {
+            e.preventDefault();
+            window.parent.postMessage({ type: 'warmsheet-manual-close' }, '*');
+          }
           return;
         }
 

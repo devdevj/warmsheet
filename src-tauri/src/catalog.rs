@@ -1,7 +1,7 @@
-use crate::assets::{assets_dir_for_project, refresh_source_links};
+use crate::assets::{assets_dir_for_project, refresh_source_links, strip_windows_verbatim_prefix};
 use crate::exporter::render_catalog_thumbnail;
-use crate::model::{DateSessionEntry, FilmFormat, WsheetProject};
-use crate::presets::{find_preset, FilmStockPreset};
+use crate::model::{sanitize_identifier, DateSessionEntry, FilmFormat, WsheetProject};
+use crate::presets::{all_presets, find_preset, FilmStockPreset};
 use chrono::Utc;
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection};
@@ -127,22 +127,18 @@ pub fn catalog_display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().to_string())
 }
 
-fn strip_trailing_separators_str(raw: &str) -> String {
-    let trimmed_ws = raw.trim();
+pub(crate) fn strip_trailing_separators_str(s: &str) -> &str {
+    let trimmed_ws = s.trim();
     if trimmed_ws.len() <= 1 {
-        return trimmed_ws.to_string();
+        return trimmed_ws;
     }
-    let trimmed = trimmed_ws.trim_end_matches(|c| c == '/' || c == '\\');
+    let trimmed = trimmed_ws.trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
-        trimmed_ws
-            .chars()
-            .next()
-            .map(|c| c.to_string())
-            .unwrap_or_default()
-    } else if trimmed.len() == 2 && trimmed.ends_with(':') {
-        format!("{trimmed}\\")
+        &trimmed_ws[..1]
+    } else if trimmed.len() == 2 && trimmed.ends_with(':') && trimmed_ws.len() >= 3 {
+        &trimmed_ws[..3]
     } else {
-        trimmed.to_string()
+        trimmed
     }
 }
 
@@ -150,15 +146,16 @@ fn normalize_catalog_path_str(path: &Path) -> String {
     if let Ok(canon) = fs::canonicalize(path) {
         return canon.to_string_lossy().to_string();
     }
-    strip_trailing_separators_str(&path.to_string_lossy())
+    strip_trailing_separators_str(&path.to_string_lossy()).to_string()
 }
 
 fn canonical_match_key(path: &Path) -> String {
     if let Ok(canon) = fs::canonicalize(path) {
         return canon.to_string_lossy().to_string();
     }
-    let stripped = strip_trailing_separators_str(&path.to_string_lossy());
-    let stripped_path = Path::new(&stripped);
+    let raw_lossy = path.to_string_lossy();
+    let stripped = strip_trailing_separators_str(&raw_lossy);
+    let stripped_path = Path::new(stripped);
     if let (Some(parent), Some(name)) = (stripped_path.parent(), stripped_path.file_name()) {
         if !parent.as_os_str().is_empty() {
             if let Ok(canon_parent) = fs::canonicalize(parent) {
@@ -166,7 +163,7 @@ fn canonical_match_key(path: &Path) -> String {
             }
         }
     }
-    stripped
+    stripped.to_string()
 }
 
 pub fn load_library_config(app_config_dir: &Path) -> LibraryConfig {
@@ -192,15 +189,6 @@ pub fn resolve_default_library_dir(docs_root: &Path) -> PathBuf {
     } else {
         docs_root.join(DEFAULT_CATALOG_PACKAGE_NAME)
     }
-}
-
-pub fn load_library_dir(app_config_dir: &Path, default_dir: &Path) -> PathBuf {
-    let cfg = load_library_config(app_config_dir);
-    let trimmed = cfg.library_dir.trim();
-    if !trimmed.is_empty() {
-        return PathBuf::from(trimmed);
-    }
-    default_dir.to_path_buf()
 }
 
 pub fn record_recent_library(
@@ -239,10 +227,6 @@ pub fn record_recent_library(
     cfg.recent_libraries = deduped;
     save_library_config(app_config_dir, &cfg)?;
     Ok(cfg)
-}
-
-pub fn save_library_dir(app_config_dir: &Path, library_dir: &Path) -> Result<(), String> {
-    record_recent_library(app_config_dir, library_dir).map(|_| ())
 }
 
 pub fn remove_recent_library(
@@ -303,6 +287,21 @@ pub fn build_recent_catalog_entries_readonly(app_config_dir: &Path) -> Vec<Recen
         .collect()
 }
 
+fn catalog_has_missing_wsheet_paths(conn: &Connection) -> bool {
+    let Ok(mut stmt) = conn.prepare("SELECT wsheet_path FROM sheets") else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
+        return false;
+    };
+    for path_str in rows.flatten() {
+        if !Path::new(&path_str).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
 fn build_ready_startup_status(
     target: PathBuf,
     app_config_dir: &Path,
@@ -314,6 +313,19 @@ fn build_ready_startup_status(
             "[WarmSheet] Failed ensuring existing catalog structure '{}': {err}",
             target.display()
         );
+    }
+    let needs_rescan = open_catalog_db(&target)
+        .ok()
+        .map(|c| catalog_has_missing_wsheet_paths(&c))
+        .unwrap_or(false);
+    if needs_rescan {
+        let presets = all_presets(Some(app_config_dir));
+        if let Err(err) = rescan_library(&target, &presets) {
+            eprintln!(
+                "[WarmSheet] Auto-rescan on moved catalog '{}' failed: {err}",
+                target.display()
+            );
+        }
     }
     let info = open_catalog_db(&target)
         .ok()
@@ -464,6 +476,55 @@ pub fn thumb_path_for_sheet(library_dir: &Path, sheet_id: &str) -> PathBuf {
 
 pub fn db_path(library_dir: &Path) -> PathBuf {
     library_dir.join(CATALOG_DB_FILENAME)
+}
+
+fn normalize_path_for_containment(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return strip_windows_verbatim_prefix(canon);
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(canon_parent) = fs::canonicalize(parent) {
+                return strip_windows_verbatim_prefix(canon_parent).join(name);
+            }
+        }
+    }
+    strip_windows_verbatim_prefix(path.to_path_buf())
+}
+
+pub fn is_path_inside_sheets_dir(library_dir: &Path, candidate: &Path) -> bool {
+    let norm_sheets = normalize_path_for_containment(&sheets_dir(library_dir));
+    let norm_cand = normalize_path_for_containment(candidate);
+    #[cfg(windows)]
+    {
+        let s_comps: Vec<String> = norm_sheets
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect();
+        let c_comps: Vec<String> = norm_cand
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect();
+        c_comps.len() > s_comps.len() && c_comps[..s_comps.len()] == s_comps[..]
+    }
+    #[cfg(not(windows))]
+    {
+        norm_cand.starts_with(&norm_sheets) && norm_cand != norm_sheets
+    }
+}
+
+pub fn has_managed_sheet_entry(conn: &Connection, library_dir: &Path, sheet_id: &str) -> bool {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT wsheet_path FROM sheets WHERE id = ?1",
+            params![sheet_id],
+            |row| row.get::<_, String>(0),
+        )
+        .ok();
+    match existing {
+        Some(path_str) => is_path_inside_sheets_dir(library_dir, Path::new(&path_str)),
+        None => false,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -735,6 +796,29 @@ fn slugify_title(title: &str) -> String {
     }
 }
 
+fn sanitize_date_for_filename(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        Utc::now().format("%Y-%m-%d").to_string()
+    } else {
+        trimmed
+    }
+}
+
 /// Computes the managed `.wsheet` path inside `<library_dir>/sheets/<YYYY>/<YYYY-MM-DD>_<slug>_<short_id>.wsheet`.
 /// If `project.project_path` is already inside `library_dir`, keeps that path in place.
 pub fn resolve_managed_sheet_path(library_dir: &Path, project: &WsheetProject) -> PathBuf {
@@ -750,12 +834,13 @@ pub fn resolve_managed_sheet_path(library_dir: &Path, project: &WsheetProject) -
         }
     }
 
-    let primary_date = project
+    let raw_primary_date = project
         .shot_dates
         .first()
         .cloned()
         .filter(|d| !d.trim().is_empty())
         .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+    let primary_date = sanitize_date_for_filename(&raw_primary_date);
 
     let year = primary_date
         .get(0..4)
@@ -1257,8 +1342,11 @@ pub fn get_catalog_info_with_config(
     })
 }
 
-pub fn get_catalog_info(conn: &Connection, library_dir: &Path) -> Result<CatalogInfo, String> {
-    get_catalog_info_with_config(conn, library_dir, None)
+fn has_forbidden_catalog_name_char(c: char) -> bool {
+    matches!(
+        c,
+        '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'
+    ) || c.is_control()
 }
 
 pub fn create_catalog_package_at(
@@ -1266,37 +1354,44 @@ pub fn create_catalog_package_at(
     raw_name: &str,
     app_config_dir: &Path,
 ) -> Result<(PathBuf, CatalogInfo), String> {
-    let trimmed = raw_name.trim();
-    if trimmed.is_empty() {
+    if raw_name.trim().is_empty() {
         return Err("카탈로그 이름을 입력해주세요.".to_string());
     }
-    if trimmed == "."
-        || trimmed == ".."
-        || trimmed
-            .chars()
-            .any(|c| matches!(c, '/' | '\\' | ':' | '\0'))
+    let cleaned_leading = raw_name.trim_start();
+    if cleaned_leading == "."
+        || cleaned_leading == ".."
+        || cleaned_leading.chars().any(has_forbidden_catalog_name_char)
     {
         return Err(
-            "카탈로그 이름에 사용할 수 없는 문자(/, \\, :)가 포함되어 있습니다.".to_string(),
+            "카탈로그 이름에 사용할 수 없는 문자(/, \\, :, *, ?, \", <, >, |) 또는 제어문자가 포함되어 있습니다."
+                .to_string(),
         );
     }
+    if cleaned_leading.ends_with('.') || cleaned_leading.ends_with(char::is_whitespace) {
+        return Err("카탈로그 이름 끝에 공백이나 마침표를 사용할 수 없습니다.".to_string());
+    }
 
-    let has_wcat_ext = trimmed.as_bytes().len() >= 5
-        && trimmed.as_bytes()[trimmed.as_bytes().len() - 5..].eq_ignore_ascii_case(b".wcat");
+    let has_wcat_ext = cleaned_leading.as_bytes().len() >= 5
+        && cleaned_leading.as_bytes()[cleaned_leading.as_bytes().len() - 5..]
+            .eq_ignore_ascii_case(b".wcat");
 
     let final_name = if has_wcat_ext {
-        let stem = trimmed[..trimmed.len() - 5].trim();
-        if stem.is_empty() {
+        let raw_stem = &cleaned_leading[..cleaned_leading.len() - 5];
+        if raw_stem.trim().is_empty() {
             return Err("카탈로그 이름을 입력해주세요.".to_string());
         }
-        if stem == "." || stem == ".." {
+        if raw_stem == "." || raw_stem == ".." {
             return Err(
-                "카탈로그 이름에 사용할 수 없는 문자(/, \\, :)가 포함되어 있습니다.".to_string(),
+                "카탈로그 이름에 사용할 수 없는 문자(/, \\, :, *, ?, \", <, >, |) 또는 제어문자가 포함되어 있습니다."
+                    .to_string(),
             );
         }
-        trimmed.to_string()
+        if raw_stem.ends_with('.') || raw_stem.ends_with(char::is_whitespace) {
+            return Err("카탈로그 이름 끝에 공백이나 마침표를 사용할 수 없습니다.".to_string());
+        }
+        cleaned_leading.to_string()
     } else {
-        format!("{trimmed}.wcat")
+        format!("{cleaned_leading}.wcat")
     };
 
     if !parent_dir.is_dir() {
@@ -1475,6 +1570,12 @@ pub fn rescan_library(
     for (id, path_str) in existing_rows {
         if !seen_ids.contains(&id) && !Path::new(&path_str).is_file() {
             if conn.execute("DELETE FROM sheets WHERE id = ?1", params![id]).is_ok() {
+                if sanitize_identifier(&id).is_some() {
+                    let orphan_thumb = thumb_path_for_sheet(library_dir, &id);
+                    if orphan_thumb.is_file() {
+                        let _ = fs::remove_file(&orphan_thumb);
+                    }
+                }
                 removed_count += 1;
             }
         }
@@ -1486,9 +1587,11 @@ pub fn rescan_library(
     })
 }
 
-/// Deletes a sheet from `catalog.db` (cascading child tags) and optionally deletes its files on disk.
+/// Deletes a sheet from `catalog.db` (cascading child tags), cleans up its catalog thumbnail cache,
+/// and optionally deletes its `.wsheet` and `<stem>_assets/` files on disk.
 pub fn delete_sheet(
     conn: &Connection,
+    library_dir: &Path,
     sheet_id: &str,
     delete_files: bool,
 ) -> Result<bool, String> {
@@ -1503,6 +1606,13 @@ pub fn delete_sheet(
     let deleted = conn
         .execute("DELETE FROM sheets WHERE id = ?1", params![sheet_id])
         .map_err(|e| format!("Failed deleting sheet from catalog: {e}"))?;
+
+    if sanitize_identifier(sheet_id).is_some() {
+        let managed_thumb = thumb_path_for_sheet(library_dir, sheet_id);
+        if managed_thumb.is_file() {
+            let _ = fs::remove_file(&managed_thumb);
+        }
+    }
 
     if delete_files {
         if let Some((wsheet_str, thumb_opt)) = paths {
@@ -1750,12 +1860,17 @@ mod tests {
         assert!(thumb_path_for_sheet(lib_dir, "rescan-01").is_file());
         assert!(thumb_path_for_sheet(lib_dir, "rescan-02").is_file());
 
-        // Delete one file from disk and verify rescan prunes stale row
+        // Delete one file from disk and verify rescan prunes stale row + orphan thumbnail
         fs::remove_file(&path1).unwrap();
         drop(conn);
         let report2 = rescan_library(lib_dir, &presets).unwrap();
         assert_eq!(report2.indexed_count, 1);
         assert_eq!(report2.removed_count, 1);
+        assert!(
+            !thumb_path_for_sheet(lib_dir, "rescan-01").exists(),
+            "Orphan thumbnail for removed sheet must be cleaned up during rescan"
+        );
+        assert!(thumb_path_for_sheet(lib_dir, "rescan-02").is_file());
 
         let conn2 = open_catalog_db(lib_dir).unwrap();
         let remaining = query_sheets(&conn2, &CatalogFilter::default()).unwrap();
@@ -2003,13 +2118,33 @@ mod tests {
             "카탈로그 이름을 입력해주세요."
         );
 
-        // Rejects forbidden chars (/, \, :, \0) and . / ..
-        for bad in ["a/b", "a\\b", "a:b", "a\0b", ".", "..", "..wcat"] {
+        // Rejects forbidden chars (/, \, :, Windows <, >, ", |, ?, *, control chars) and . / ..
+        for bad in [
+            "a/b", "a\\b", "a:b", "a\0b", "a<b", "a>b", "a\"b", "a|b", "a?b", "a*b", "a\nb",
+            "a\x1fb", ".", "..", "..wcat",
+        ] {
             let err = create_catalog_package_at(&parent_dir, bad, &cfg_dir).unwrap_err();
             assert_eq!(
                 err,
-                "카탈로그 이름에 사용할 수 없는 문자(/, \\, :)가 포함되어 있습니다.",
-                "Expected forbidden char error for '{bad}'"
+                "카탈로그 이름에 사용할 수 없는 문자(/, \\, :, *, ?, \", <, >, |) 또는 제어문자가 포함되어 있습니다.",
+                "Expected forbidden char error for '{bad:?}'"
+            );
+        }
+
+        // Rejects trailing space or trailing period (including stem before .wcat)
+        for bad_trailing in [
+            "Seoul ",
+            "Seoul.",
+            "Seoul .wcat",
+            "Seoul..wcat",
+            "Seoul.wcat ",
+            "Seoul.wcat.",
+        ] {
+            let err = create_catalog_package_at(&parent_dir, bad_trailing, &cfg_dir).unwrap_err();
+            assert_eq!(
+                err,
+                "카탈로그 이름 끝에 공백이나 마침표를 사용할 수 없습니다.",
+                "Expected trailing space/dot error for '{bad_trailing:?}'"
             );
         }
 
@@ -2390,6 +2525,110 @@ mod tests {
         );
         assert!(!docs_root.join(DEFAULT_CATALOG_PACKAGE_NAME).exists());
         assert!(!docs_root.join(LEGACY_CATALOG_DIR_NAME).exists());
+    }
+
+    #[test]
+    fn managed_date_sanitization_delete_thumb_cleanup_and_moved_catalog_auto_rescan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let presets = builtin_presets();
+
+        // 1. resolve_managed_sheet_path sanitizes slashes & special chars in primary_date
+        let mut slash_date_proj = WsheetProject::default();
+        slash_date_proj.id = "abcd1234-5678".to_string();
+        slash_date_proj.roll_title = "WINTER ROLL".to_string();
+        slash_date_proj.shot_dates = vec!["2026/12/27".to_string()];
+
+        let managed_path = resolve_managed_sheet_path(tmp.path(), &slash_date_proj);
+        assert_eq!(
+            managed_path,
+            sheets_dir(tmp.path())
+                .join("2026")
+                .join("2026-12-27_winter-roll_abcd1234.wsheet")
+        );
+
+        // 2. delete_sheet cleans up catalog thumbnail regardless of delete_files
+        let dir_a = tmp.path().join("loc_a").join("Studio.wcat");
+        ensure_library_structure(&dir_a).unwrap();
+        let s1 = make_sheet(
+            "del-keep-files",
+            "KEEP WSHEET",
+            &["2026-06-10"],
+            &["Leica M6"],
+            &["35mm Summicron"],
+            "kodak-portra-400",
+            "C-41",
+            "Lab",
+        );
+        let s1_path = resolve_managed_sheet_path(&dir_a, &s1);
+        fs::create_dir_all(s1_path.parent().unwrap()).unwrap();
+        fs::write(&s1_path, serde_json::to_string_pretty(&s1).unwrap()).unwrap();
+
+        let s2 = make_sheet(
+            "moved-sheet-01",
+            "MOVED CATALOG SHEET",
+            &["2026-07-15"],
+            &["Nikon FM2"],
+            &["50mm f/1.4"],
+            "ilford-hp5-plus-400",
+            "B&W",
+            "Self",
+        );
+        let s2_path = resolve_managed_sheet_path(&dir_a, &s2);
+        fs::create_dir_all(s2_path.parent().unwrap()).unwrap();
+        fs::write(&s2_path, serde_json::to_string_pretty(&s2).unwrap()).unwrap();
+
+        rescan_library(&dir_a, &presets).unwrap();
+        assert!(thumb_path_for_sheet(&dir_a, "del-keep-files").is_file());
+        assert!(thumb_path_for_sheet(&dir_a, "moved-sheet-01").is_file());
+
+        {
+            let conn = open_catalog_db(&dir_a).unwrap();
+            let deleted = delete_sheet(&conn, &dir_a, "del-keep-files", false).unwrap();
+            assert!(deleted);
+        }
+        assert!(
+            !thumb_path_for_sheet(&dir_a, "del-keep-files").exists(),
+            "Catalog thumb must be deleted even when delete_files=false"
+        );
+        assert!(
+            s1_path.is_file(),
+            "delete_files=false must preserve the .wsheet file on disk"
+        );
+        // Remove s1_path before moving catalog so only moved-sheet-01 remains
+        fs::remove_file(&s1_path).unwrap();
+
+        // 3. Move entire .wcat folder to a new location and verify startup status auto-rescans paths
+        let dir_b_parent = tmp.path().join("loc_b");
+        fs::create_dir_all(&dir_b_parent).unwrap();
+        let dir_b = dir_b_parent.join("Studio.wcat");
+        fs::rename(&dir_a, &dir_b).unwrap();
+        assert!(!s2_path.exists(), "Old wsheet_path must no longer exist");
+
+        let cfg_dir = tmp.path().join("cfg_moved");
+        save_library_config(
+            &cfg_dir,
+            &LibraryConfig {
+                library_dir: dir_b.to_string_lossy().to_string(),
+                recent_libraries: vec![dir_b.to_string_lossy().to_string()],
+            },
+        )
+        .unwrap();
+
+        let docs_root = tmp.path().join("docs");
+        fs::create_dir_all(&docs_root).unwrap();
+        let (_, startup) = resolve_startup_catalog_status(&cfg_dir, &docs_root);
+        assert_eq!(startup.status, "ready");
+        assert_eq!(startup.catalog_info.as_ref().unwrap().total_sheets, 1);
+
+        let conn_b = open_catalog_db(&dir_b).unwrap();
+        let rows_b = query_sheets(&conn_b, &CatalogFilter::default()).unwrap();
+        assert_eq!(rows_b.len(), 1);
+        assert_eq!(rows_b[0].id, "moved-sheet-01");
+        assert!(
+            Path::new(&rows_b[0].wsheet_path).is_file(),
+            "Auto-rescan should update wsheet_path to new moved location"
+        );
+        assert!(rows_b[0].wsheet_path.starts_with(&*dir_b.to_string_lossy()));
     }
 
     #[cfg(target_os = "macos")]

@@ -112,10 +112,6 @@ export async function getCatalogInfo(): Promise<CatalogInfo> {
   return invoke<CatalogInfo>("get_catalog_info");
 }
 
-export async function setCatalogLibraryDir(newDir: string): Promise<CatalogInfo> {
-  return invoke<CatalogInfo>("set_catalog_library_dir", { newDir });
-}
-
 export async function createCatalogPackage(
   parentDir: string,
   name: string,
@@ -295,27 +291,26 @@ export async function subscribeWarmscanEvents(handlers: {
   onSessionStarted?: (proj: WsheetProject) => void;
 }): Promise<UnlistenFn[]> {
   if (!isTauriRuntime()) return [];
-  const unlisteners: UnlistenFn[] = [];
-  unlisteners.push(
-    await listen<WsheetProject>("warmsheet://project-updated", (e) => {
+  const tasks: Array<Promise<UnlistenFn>> = [
+    listen<WsheetProject>("warmsheet://project-updated", (e) => {
       handlers.onProjectUpdated(e.payload);
     }),
-  );
+  ];
   if (handlers.onFrameIngested) {
-    unlisteners.push(
-      await listen<FrameItem>("warmsheet://frame-ingested", (e) => {
+    tasks.push(
+      listen<FrameItem>("warmsheet://frame-ingested", (e) => {
         handlers.onFrameIngested?.(e.payload);
       }),
     );
   }
   if (handlers.onSessionStarted) {
-    unlisteners.push(
-      await listen<WsheetProject>("warmsheet://session-started", (e) => {
+    tasks.push(
+      listen<WsheetProject>("warmsheet://session-started", (e) => {
         handlers.onSessionStarted?.(e.payload);
       }),
     );
   }
-  return unlisteners;
+  return Promise.all(tasks);
 }
 
 export interface ImportProgressEvent {

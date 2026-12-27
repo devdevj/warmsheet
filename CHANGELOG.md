@@ -5,6 +5,20 @@ All notable changes to **WarmSheet** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-27
+
+### Improved
+
+- **로컬 타임존 날짜 & 카탈로그 `START DATE` 통계 일치화:** UTC 기반 날짜 계산을 로컬 타임존(`formatLocalIsoDate`)으로 통일하고, `START DATE` 기준일을 시간순 최소 촬영일로 일원화하여 `YEAR` / `MONTH` 달력 화면과 우측 `ARCHIVE STATS`(KPI · 스톡 · 장비 · 장소 · `MONTHLY RHYTHM` 롤 수) 집계가 100% 일치하도록 개선.
+- **고해상도 Export 메모리 절감 및 코드베이스 정리:** 고해상도 Export 파이프라인의 메모리 사용량을 절감하고, 미사용 플러그인·중복 유틸·죽은 CSS 셀렉터를 정리하는 한편 오프라인 매뉴얼(`public/manual.html`)을 v0.2.1 실제 동작에 맞춰 현행화.
+- **Windows 경로 호환성 강화:** `.wcat` 카탈로그 이름의 파일시스템 예약 문자 검증을 macOS·Windows 공통 규칙으로 통합하고 크로스플랫폼 경로 처리 호환성을 개선.
+
+### Fixed
+
+- **macOS 한글 IME 조합 안정화:** 스튜디오 인스펙터, 플로팅 리본 분할선 메모, 카탈로그 생성 폼 입력창 전반에 `isImeComposing` 가드를 적용해 한글 마지막 음절 조합 중 `Enter` / `Escape` 조기 제출·취소 및 잔여 음절 버그 수정, 한글 커스텀 필름 프리셋 ID 충돌 방지 보강.
+- **시트 열기 미저장 변경사항 보호:** 외부 `.wsheet` 열기(`OPEN`) 및 카탈로그 시트 열기 시에도 미저장 변경사항 보호 모달이 동작하도록 보강.
+- **실시간 동기화 · 루뻬 히트박스 · 레이아웃/번 블리드 Export 정합성 보강:** 프로젝트 상태 실시간 동기화, 루뻬 히트박스 판정, 플로팅 리본 및 우클릭 서브메뉴 뷰포트 클램핑, `120 6×12`(`1×6`) 레이아웃 및 Leader / Tail Burn 블리드의 프리뷰–Export 정합성 수정.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

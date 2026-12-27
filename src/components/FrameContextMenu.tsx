@@ -30,7 +30,7 @@ export interface FrameContextMenuProps {
 }
 
 const VIEWPORT_MARGIN = 8;
-const SUBMENU_EST_WIDTH = 224;
+const SUBMENU_EST_WIDTH = 268;
 
 export const FrameContextMenu: React.FC<FrameContextMenuProps> = ({
   x,
@@ -97,10 +97,26 @@ export const FrameContextMenu: React.FC<FrameContextMenuProps> = ({
     }
     const subEl = submenuRef.current;
     const wrapEl = subEl?.parentElement;
+    const menuEl = menuRef.current;
     if (!subEl || !wrapEl) return;
     const subRect = subEl.getBoundingClientRect();
     const wrapRect = wrapEl.getBoundingClientRect();
+    const vw = window.innerWidth;
     const vh = window.innerHeight;
+
+    if (menuEl) {
+      const menuRect = menuEl.getBoundingClientRect();
+      const overflowsRight =
+        menuRect.right + subRect.width + VIEWPORT_MARGIN > vw;
+      const fitsLeft =
+        menuRect.left - subRect.width - VIEWPORT_MARGIN >= 0;
+      const shouldFlipLeft =
+        overflowsRight && (fitsLeft || menuRect.left > vw - menuRect.right);
+      if (shouldFlipLeft !== flipSubmenuLeft) {
+        setFlipSubmenuLeft(shouldFlipLeft);
+      }
+    }
+
     const defaultViewportTop = wrapRect.top - 4;
     const clampedViewportTop = Math.max(
       VIEWPORT_MARGIN,

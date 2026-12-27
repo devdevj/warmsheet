@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useRef } from "react";
 import { BookOpen, X } from "lucide-react";
 
 export interface ManualModalProps {
@@ -7,8 +7,11 @@ export interface ManualModalProps {
 }
 
 export const ManualModal: React.FC<ManualModalProps> = ({ open, onClose }) => {
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+
   useEffect(() => {
     if (!open) return;
+    iframeRef.current?.contentWindow?.focus();
     const onMessage = (event: MessageEvent) => {
       if (
         event.data &&
@@ -40,7 +43,7 @@ export const ManualModal: React.FC<ManualModalProps> = ({ open, onClose }) => {
           <div className="manual-modal-title">
             <BookOpen size={13} className="manual-modal-icon" />
             <span>WARMSHEET MANUAL</span>
-            <span className="manual-modal-tag">OFFLINE GUIDE · v0.2.0</span>
+            <span className="manual-modal-tag">OFFLINE GUIDE · v0.2.1</span>
           </div>
           <button
             type="button"
@@ -55,9 +58,13 @@ export const ManualModal: React.FC<ManualModalProps> = ({ open, onClose }) => {
         </div>
         <div className="manual-modal-body">
           <iframe
+            ref={iframeRef}
             className="manual-modal-iframe"
             src="/manual.html"
             title="WarmSheet User Manual"
+            onLoad={() => {
+              iframeRef.current?.contentWindow?.focus();
+            }}
           />
         </div>
       </div>

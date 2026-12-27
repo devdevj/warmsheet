@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import {
   MARKER_COLOR_HEX,
+  isImeComposing,
   type DateSessionEntry,
   type FrameCrop,
   type FrameItem,
@@ -123,8 +124,13 @@ export const CutFloatingRibbon: React.FC<CutFloatingRibbonProps> = ({
 }) => {
   const ribbonRef = useRef<HTMLDivElement | null>(null);
   const [measuredHalfWidth, setMeasuredHalfWidth] = useState<number>(220);
+  const [measuredHeight, setMeasuredHeight] = useState<number>(96);
+  const [topBarBottom, setTopBarBottom] = useState<number>(44);
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1280,
+  );
+  const [viewportHeight, setViewportHeight] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerHeight : 800,
   );
   const [splitEditorOpen, setSplitEditorOpen] = useState<boolean>(false);
   const [splitLabelDraft, setSplitLabelDraft] = useState<string>("");
@@ -138,17 +144,39 @@ export const CutFloatingRibbon: React.FC<CutFloatingRibbonProps> = ({
     const updateMetrics = () => {
       if (typeof window !== "undefined") {
         setViewportWidth(window.innerWidth);
+        setViewportHeight(window.innerHeight);
+      }
+      if (typeof document !== "undefined") {
+        const topBarEl = document.querySelector(".topbar");
+        if (topBarEl) {
+          const rect = topBarEl.getBoundingClientRect();
+          if (rect.bottom > 0) {
+            setTopBarBottom(Math.ceil(rect.bottom));
+          }
+        }
       }
       if (ribbonRef.current) {
         const w = ribbonRef.current.offsetWidth;
+        const h = ribbonRef.current.offsetHeight;
         if (w > 0) {
           setMeasuredHalfWidth(Math.max(180, Math.ceil(w / 2) + 12));
+        }
+        if (h > 0) {
+          setMeasuredHeight(Math.ceil(h));
         }
       }
     };
     updateMetrics();
     window.addEventListener("resize", updateMetrics);
-    return () => window.removeEventListener("resize", updateMetrics);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && ribbonRef.current) {
+      ro = new ResizeObserver(updateMetrics);
+      ro.observe(ribbonRef.current);
+    }
+    return () => {
+      window.removeEventListener("resize", updateMetrics);
+      ro?.disconnect();
+    };
   }, [
     anchor,
     frame?.id,
@@ -166,10 +194,20 @@ export const CutFloatingRibbon: React.FC<CutFloatingRibbonProps> = ({
   if (!anchor || !frame) return null;
 
   const isSelectMode = toolMode === "select";
-  const flipBelow = anchor.rect.top < (isSelectMode ? (splitEditorOpen ? 186 : 148) : 110);
+  const fallbackHeight = isSelectMode ? (splitEditorOpen ? 132 : 96) : 40;
+  const ribbonHeight = measuredHeight > 0 ? measuredHeight : fallbackHeight;
+  const minTop = Math.max(52, topBarBottom + 8);
+  const maxTop = Math.max(minTop, viewportHeight - ribbonHeight - 8);
   const anchorBottom = anchor.rect.top + anchor.rect.height;
-  const top = flipBelow ? anchorBottom + 10 : anchor.rect.top - 10;
-  const transform = flipBelow ? "translate(-50%, 0)" : "translate(-50%, -100%)";
+  const aboveTop = anchor.rect.top - 10 - ribbonHeight;
+  const belowTop = anchorBottom + 10;
+  const flipBelow =
+    aboveTop < minTop &&
+    (belowTop <= maxTop ||
+      viewportHeight - 8 - anchorBottom >= anchor.rect.top - minTop);
+  const rawTop = flipBelow ? belowTop : aboveTop;
+  const top = Math.round(Math.max(minTop, Math.min(maxTop, rawTop)));
+  const transform = "translate(-50%, 0)";
 
   const centerX = anchor.rect.left + anchor.rect.width / 2;
   const minMargin = Math.min(measuredHalfWidth, Math.max(16, viewportWidth / 2 - 8));
@@ -390,7 +428,8 @@ export const CutFloatingRibbon: React.FC<CutFloatingRibbonProps> = ({
                 onChange={(e) => setSplitLabelDraft(e.target.value)}
                 onKeyDown={(e) => {
                   e.stopPropagation();
-                  if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                  if (isImeComposing(e)) return;
+                  if (e.key === "Enter") {
                     e.preventDefault();
                     handleSaveSplit();
                   } else if (e.key === "Escape") {
@@ -610,7 +649,7 @@ export const CutFloatingRibbon: React.FC<CutFloatingRibbonProps> = ({
             <div className="seg-group" role="group" aria-label="Cut marker">
               <button
                 type="button"
-                className={`seg-btn ${markerKind === "pick" ? "active" : ""}`}
+                className={`seg-btn ${markerKind === "pick" ? "active-pick" : ""}`}
                 onClick={() => onSetMarker(frame.id, "pick", activePenColor)}
                 title="Mark cut as PICK"
               >

@@ -22,6 +22,7 @@
   --font-ui: "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
   --font-hand: "Kalam", "Caveat", cursive;
+  --topbar-h: 44px;
 }
 
 * {
@@ -109,6 +110,8 @@ select {
 }
 
 .topbar {
+  position: relative;
+  z-index: 82;
   height: auto;
   min-height: 44px;
   background: var(--bg-topbar);
@@ -407,7 +410,7 @@ select {
 
 .drop-overlay {
   position: fixed;
-  inset: 44px 310px 0 0;
+  inset: var(--topbar-h, 44px) 310px 0 0;
   z-index: 80;
   background: rgba(17, 16, 18, 0.86);
   border: 1px dashed var(--accent-amber);
@@ -1591,15 +1594,6 @@ select {
   border-color: transparent;
 }
 
-.cut-override-box {
-  margin-top: 8px;
-  padding-top: 10px;
-  border-top: 1px solid var(--hairline);
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-
 .cut-effective-summary {
   display: flex;
   flex-direction: column;
@@ -1679,15 +1673,6 @@ select {
 
 .inspector-quick-chips .ribbon-override-chip {
   max-width: 100%;
-}
-
-.asset-health-sub {
-  margin-top: 2px;
-  padding-top: 9px;
-  border-top: 1px solid var(--hairline);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
 }
 
 /* =========================================================
@@ -3286,7 +3271,6 @@ select {
   text-align: center;
 }
 
-.ribbon-readout.amber,
 .ribbon-frame-badge {
   color: var(--accent-amber);
   font-weight: 600;
@@ -3404,16 +3388,6 @@ select {
   gap: 10px;
 }
 
-.day-drawer-top-bar {
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--hairline);
-  background: var(--bg-topbar);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
 .day-drawer-empty-actions {
   margin-top: 10px;
   display: flex;
@@ -3505,14 +3479,6 @@ select {
 
 .stats-kpi-value.amber {
   color: var(--accent-amber);
-}
-
-.stats-kpi-value.green {
-  color: var(--accent-green);
-}
-
-.stats-kpi-value.red {
-  color: var(--accent-red);
 }
 
 .stats-kpi-sub {
@@ -3669,13 +3635,13 @@ select {
   color: var(--text-secondary);
 }
 
-.stats-bar-row.is-active .stats-bar-name,
-.stats-bar-row.is-active .stats-bar-val {
+.stats-bar-row.is-active .stats-bar-name {
   color: var(--accent-amber);
+  font-weight: 600;
 }
 
-.stats-bar-row.is-active .stats-bar-name {
-  font-weight: 600;
+.stats-bar-row.is-active .stats-bar-val {
+  color: var(--accent-amber);
 }
 
 .stats-bar-track {

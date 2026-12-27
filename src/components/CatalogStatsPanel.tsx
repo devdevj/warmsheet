@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import type { CatalogSheetEntry, FilmCategory, FilmStockPreset } from "../types";
 
 export interface CatalogStatsPanelProps {
+  view?: "year" | "month" | "grid";
   entries: CatalogSheetEntry[];
   rhythmEntries: CatalogSheetEntry[];
   presets: FilmStockPreset[];
@@ -73,18 +74,27 @@ function canonicalProcessOrderIndex(proc: string): number {
   return idx >= 0 ? idx : CANONICAL_PROCESSES.length;
 }
 
+function getEntryStartDate(entry: CatalogSheetEntry): string {
+  const cleanDates = (entry.shot_dates ?? [])
+    .map((d) => d.trim())
+    .filter(Boolean)
+    .sort();
+  return cleanDates[0] || entry.primary_date?.trim() || "";
+}
+
 function getEffectiveDates(entry: CatalogSheetEntry, dateMode: "all" | "start"): string[] {
   if (dateMode === "start") {
-    const primary = entry.primary_date?.trim();
-    return primary ? [primary] : [];
+    const start = getEntryStartDate(entry);
+    return start ? [start] : [];
   }
   const shotDates = (entry.shot_dates ?? []).map((d) => d.trim()).filter(Boolean);
   if (shotDates.length > 0) return shotDates;
-  const primary = entry.primary_date?.trim();
+  const primary = entry.primary_date?.trim() || "";
   return primary ? [primary] : [];
 }
 
 export const CatalogStatsPanel: React.FC<CatalogStatsPanelProps> = ({
+  view,
   entries,
   rhythmEntries,
   presets,
@@ -107,6 +117,30 @@ export const CatalogStatsPanel: React.FC<CatalogStatsPanelProps> = ({
 }) => {
   const [gearTab, setGearTab] = useState<"camera" | "lens">("camera");
 
+  const resolvedView: "year" | "month" | "grid" =
+    view ?? (rhythmYear === null ? "grid" : activeMonth !== null ? "month" : "year");
+  const effectiveDateMode: "all" | "start" = resolvedView === "grid" ? "all" : dateMode;
+  const dateScopePrefix = useMemo(() => {
+    if (resolvedView === "month" && rhythmYear !== null && activeMonth !== null) {
+      return `${String(rhythmYear).padStart(4, "0")}-${String(activeMonth).padStart(2, "0")}-`;
+    }
+    if (resolvedView === "year" && rhythmYear !== null) {
+      return `${String(rhythmYear).padStart(4, "0")}-`;
+    }
+    return null;
+  }, [activeMonth, resolvedView, rhythmYear]);
+
+  const scopedEntries = useMemo(() => {
+    if (effectiveDateMode !== "start" || !dateScopePrefix) return entries;
+    return entries.filter((entry) => getEntryStartDate(entry).startsWith(dateScopePrefix));
+  }, [dateScopePrefix, effectiveDateMode, entries]);
+
+  const scopedRhythmEntries = useMemo(() => {
+    if (effectiveDateMode !== "start" || rhythmYear === null) return rhythmEntries;
+    const yPrefix = `${String(rhythmYear).padStart(4, "0")}-`;
+    return rhythmEntries.filter((entry) => getEntryStartDate(entry).startsWith(yPrefix));
+  }, [effectiveDateMode, rhythmEntries, rhythmYear]);
+
   const presetMap = useMemo(() => {
     const map = new Map<string, FilmStockPreset>();
     for (const preset of presets) {
@@ -125,7 +159,7 @@ export const CatalogStatsPanel: React.FC<CatalogStatsPanelProps> = ({
     const uniqueStocks = new Set<string>();
     const uniqueProcesses = new Set<string>();
 
-    for (const entry of entries) {
+    for (const entry of scopedEntries) {
       const fmt = entry.format.trim();
       if (fmt.startsWith("135")) count135 += 1;
       else if (fmt.startsWith("120")) count120 += 1;
@@ -133,15 +167,11 @@ export const CatalogStatsPanel: React.FC<CatalogStatsPanelProps> = ({
       totalFrames += entry.cut_count || 0;
       totalPicked += entry.picked_count || 0;
 
-      const dates =
-        entry.shot_dates && entry.shot_dates.length > 0
-          ? entry.shot_dates
-          : entry.primary_date
-            ? [entry.primary_date]
-            : [];
-      for (const rawDate of dates) {
-        const clean = rawDate.trim();
-        if (clean) uniqueDays.add(clean);
+      const dates = getEffectiveDates(entry, effectiveDateMode);
+      for (const clean of dates) {
+        if (!clean) continue;
+        if (dateScopePrefix && !clean.startsWith(dateScopePrefix)) continue;
+        uniqueDays.add(clean);
       }
 
       const stockId = entry.film_stock_id.trim();
@@ -155,7 +185,7 @@ export const CatalogStatsPanel: React.FC<CatalogStatsPanelProps> = ({
       totalFrames > 0 ? ((totalPicked / totalFrames) * 100).toFixed(1) : "0.0";
 
     return {
-      totalRolls: entries.length,
+      totalRolls: scopedEntries.length,
       count135,
       count120,
       totalFrames,
@@ -165,16 +195,16 @@ export const CatalogStatsPanel: React.FC<CatalogStatsPanelProps> = ({
       uniqueStocks: uniqueStocks.size,
       uniqueProcesses: uniqueProcesses.size,
     };
-  }, [entries]);
+  }, [dateScopePrefix, effectiveDateMode, scopedEntries]);
 
-  // 2. Monthly Rhythm (12 months from rhythmEntries)
+  // 2. Monthly Rhythm (12 months from scopedRhythmEntries)
   const rhythm = useMemo(() => {
     const counts = new Array<number>(12).fill(0);
     const yearPrefix =
       rhythmYear !== null ? `${String(rhythmYear).padStart(4, "0")}-` : null;
 
-    for (const entry of rhythmEntries) {
-      const dates = getEffectiveDates(entry, dateMode);
+    for (const entry of scopedRhythmEntries) {
+      const dates = getEffectiveDates(entry, effectiveDateMode);
       const matchedMonths = new Set<number>();
       for (const d of dates) {
         if (yearPrefix && !d.startsWith(yearPrefix)) continue;
@@ -191,8 +221,8 @@ export const CatalogStatsPanel: React.FC<CatalogStatsPanelProps> = ({
     }
 
     const maxCount = counts.reduce((acc, c) => (c > acc ? c : acc), 0);
-    return { counts, maxCount, totalRolls: rhythmEntries.length };
-  }, [rhythmEntries, dateMode, rhythmYear]);
+    return { counts, maxCount, totalRolls: scopedRhythmEntries.length };
+  }, [scopedRhythmEntries, effectiveDateMode, rhythmYear]);
 
   // 3. Top Film Stocks (Top 5)
   const stockStats = useMemo(() => {
@@ -201,7 +231,7 @@ export const CatalogStatsPanel: React.FC<CatalogStatsPanelProps> = ({
       { count: number; procCounts: Map<string, number> }
     >();
 
-    for (const entry of entries) {
+    for (const entry of scopedEntries) {
       const stockId = entry.film_stock_id.trim();
       if (!stockId) continue;
       let group = groups.get(stockId);
@@ -216,7 +246,7 @@ export const CatalogStatsPanel: React.FC<CatalogStatsPanelProps> = ({
       }
     }
 
-    const totalRolls = entries.length;
+    const totalRolls = scopedEntries.length;
     const ranked = Array.from(groups.entries())
       .map(([id, group]) => {
         const preset = presetMap.get(id);
@@ -264,14 +294,14 @@ export const CatalogStatsPanel: React.FC<CatalogStatsPanelProps> = ({
         barWidth: maxCount > 0 ? (item.count / maxCount) * 100 : 0,
       })),
     };
-  }, [entries, presetMap]);
+  }, [scopedEntries, presetMap]);
 
   // 4. Process Mix (Ordered buckets: C-41, B&W, E-6, ECN-2, ...others)
   const processStats = useMemo(() => {
     const counts = new Map<string, number>();
     let total = 0;
 
-    for (const entry of entries) {
+    for (const entry of scopedEntries) {
       const proc = entry.development_process.trim();
       if (!proc) continue;
       counts.set(proc, (counts.get(proc) ?? 0) + 1);
@@ -303,12 +333,12 @@ export const CatalogStatsPanel: React.FC<CatalogStatsPanelProps> = ({
     });
 
     return { total, items };
-  }, [entries]);
+  }, [scopedEntries]);
 
   // 5. Gear Usage (Top 5 Cameras or Lenses)
   const gearStats = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const entry of entries) {
+    for (const entry of scopedEntries) {
       const rawList = gearTab === "camera" ? entry.cameras : entry.lenses;
       const uniqueInRoll = new Set<string>();
       for (const raw of rawList ?? []) {
@@ -320,7 +350,7 @@ export const CatalogStatsPanel: React.FC<CatalogStatsPanelProps> = ({
       }
     }
 
-    const totalRolls = entries.length;
+    const totalRolls = scopedEntries.length;
     const ranked = Array.from(counts.entries())
       .map(([name, count]) => ({
         name,
@@ -339,18 +369,18 @@ export const CatalogStatsPanel: React.FC<CatalogStatsPanelProps> = ({
         barWidth: maxCount > 0 ? (item.count / maxCount) * 100 : 0,
       })),
     };
-  }, [entries, gearTab]);
+  }, [scopedEntries, gearTab]);
 
   // 6. Lab / Developer (Top 3)
   const labStats = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const entry of entries) {
+    for (const entry of scopedEntries) {
       const lab = entry.developer_or_lab.trim();
       if (!lab) continue;
       counts.set(lab, (counts.get(lab) ?? 0) + 1);
     }
 
-    const totalRolls = entries.length;
+    const totalRolls = scopedEntries.length;
     const ranked = Array.from(counts.entries())
       .map(([name, count]) => ({
         name,
@@ -369,7 +399,7 @@ export const CatalogStatsPanel: React.FC<CatalogStatsPanelProps> = ({
         barWidth: maxCount > 0 ? (item.count / maxCount) * 100 : 0,
       })),
     };
-  }, [entries]);
+  }, [scopedEntries]);
 
   // 7. Frequent Places / Notes (Top 8 chips)
   const noteStats = useMemo(() => {
@@ -378,9 +408,13 @@ export const CatalogStatsPanel: React.FC<CatalogStatsPanelProps> = ({
       { count: number; variants: Map<string, number> }
     >();
 
-    for (const entry of entries) {
+    for (const entry of scopedEntries) {
       const dateEntries = entry.date_entries ?? {};
-      for (const session of Object.values(dateEntries)) {
+      const startDate = effectiveDateMode === "start" ? getEntryStartDate(entry) : "";
+      for (const [rawDateKey, session] of Object.entries(dateEntries)) {
+        const dateKey = rawDateKey.trim();
+        if (dateScopePrefix && !dateKey.startsWith(dateScopePrefix)) continue;
+        if (effectiveDateMode === "start" && startDate && dateKey !== startDate) continue;
         const clean = session?.note?.trim() ?? "";
         if (!clean) continue;
         const key = clean.toLowerCase();
@@ -412,7 +446,7 @@ export const CatalogStatsPanel: React.FC<CatalogStatsPanelProps> = ({
       totalUnique: ranked.length,
       items: ranked.slice(0, 8),
     };
-  }, [entries]);
+  }, [dateScopePrefix, effectiveDateMode, scopedEntries]);
 
   const normalizedSearch = activeSearchQuery.trim().toLowerCase();
 

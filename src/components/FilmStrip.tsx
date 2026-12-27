@@ -14,6 +14,7 @@ import {
   type SheetSurface,
   type StripRenderMode,
   type ToolMode,
+  deterministicSeedFromString,
   hash32,
   hashUnit,
 } from "../types";
@@ -93,7 +94,6 @@ interface FilmStripProps {
     frame: FrameItem,
     clientX: number,
     clientY: number,
-    gateRect: { left: number; top: number; width: number; height: number },
   ) => void;
 }
 
@@ -166,20 +166,33 @@ function buildBh1866Path(x: number, y: number, w: number, h: number): string {
   ].join(" ");
 }
 
-function hashString32(input: string): number {
-  let h = 2166136261 >>> 0;
-  for (let i = 0; i < input.length; i++) {
-    h ^= input.charCodeAt(i);
-    h = Math.imul(h, 16777619) >>> 0;
-  }
-  return hash32(h);
-}
-
 function estimateTextWidthMm(text: string, fontSize: number, spacingRatio: number): number {
   if (!text) return 0;
   const charW = fontSize * 0.62;
   const extra = Math.max(0, text.length - 1) * fontSize * spacingRatio;
   return text.length * charW + extra;
+}
+
+function estimateMarkingLabelWidthMm(text: string, fontSize: number, spacingRatio: number): number {
+  if (!text) return 0;
+  const chars = Array.from(text);
+  let width = 0;
+  for (const ch of chars) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (ch === " ") {
+      width += fontSize * 0.34;
+    } else if (
+      (cp >= 0x1100 && cp <= 0x11ff) ||
+      (cp >= 0x3000 && cp <= 0x9fff) ||
+      (cp >= 0xac00 && cp <= 0xd7af) ||
+      (cp >= 0xf900 && cp <= 0xfaff)
+    ) {
+      width += fontSize * 0.94;
+    } else {
+      width += fontSize * 0.58;
+    }
+  }
+  return width + Math.max(0, chars.length - 1) * fontSize * spacingRatio;
 }
 
 function hexToRgba(hex: string, alpha: number): string {
@@ -787,11 +800,16 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
   }, [isSlide, preset, surface, useContactPrint]);
 
   const showMarkings = !preset.blank_rebate || showBlankRebateNumbers;
-  const effectiveLabel = preset.blank_rebate
-    ? preset.fallback_label ?? ""
-    : preset.rebate_label;
+  const effectiveLabel = (
+    preset.blank_rebate ? preset.fallback_label ?? "" : preset.rebate_label
+  ).toUpperCase();
+  const effectiveSecondaryCode = preset.secondary_code.toUpperCase();
+  const effectiveKeykodePrefix = preset.keykode_prefix?.toUpperCase() ?? null;
   const colorPatchStyle: ColorPatchStyle = preset.color_patch_style ?? "none";
-  const presetSeedBase = useMemo(() => hashString32(preset.id), [preset.id]);
+  const presetSeedBase = useMemo(
+    () => deterministicSeedFromString(preset.id),
+    [preset.id],
+  );
 
   // Sprocket coordinates for 135 (exact 8 perfs/frame for regular 135, 14 perfs/frame for XPan)
   const sprockets = useMemo(() => {
@@ -864,13 +882,13 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
 
   const stripWidthPct = (geom.stripW / Math.max(1, geom.fullStripW)) * 100;
 
-  const effLeaderBurn = Math.max(0, Math.min(0.95, leaderBurnRatio));
+  const effLeaderBurn = Math.max(0, Math.min(0.85, leaderBurnRatio));
   const validTailCol =
     tailBurnCol != null && tailBurnCol >= 0 && tailBurnCol < rowCols
       ? tailBurnCol
       : undefined;
   const effTailBurn =
-    validTailCol !== undefined ? Math.max(0, Math.min(0.95, tailBurnRatio)) : 0;
+    validTailCol !== undefined ? Math.max(0, Math.min(0.85, tailBurnRatio)) : 0;
   const effBurnFeather = Math.max(0.02, Math.min(0.35, burnFeather));
   const effBurnHalation = Math.max(0, Math.min(1, burnHalation));
   const hasOpticalBurn = effLeaderBurn > 0.001 || effTailBurn > 0.001;
@@ -1027,14 +1045,20 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
 
   // Normalized scale factor (`u = 1.0` for 135 35mm, `u ≈ 1.757` for 120 61.5mm)
   const splitUnit = geom.stripH / 35.0;
-  const sheetOffsetX = alignRight ? geom.fullStripW - geom.stripW : 0;
+  const isCentered = magnified || maxCols === 1;
+  const sheetOffsetX = isCentered
+    ? (geom.fullStripW - geom.stripW) * 0.5
+    : alignRight
+      ? geom.fullStripW - geom.stripW
+      : 0;
+  const maxSheetRightMm = geom.fullStripW * 1.012;
 
   return (
     <div
       className={`film-strip-outer ${magnified ? "strip-magnified" : ""} ${isTruncated ? "truncated" : ""}`}
       style={{
         width: `${stripWidthPct.toFixed(4)}%`,
-        alignSelf: maxCols === 1 ? "center" : alignRight ? "flex-end" : undefined,
+        alignSelf: isCentered ? "center" : alignRight ? "flex-end" : undefined,
         transform: stripTiltDeg !== 0 ? `rotate(${stripTiltDeg.toFixed(3)}deg)` : undefined,
       }}
     >
@@ -1141,7 +1165,7 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
                 const secMaxW = Math.max(4.0, secMaxX - secTextX);
                 const baseSecSize = 1.16;
                 const estSecW = estimateTextWidthMm(
-                  preset.secondary_code,
+                  effectiveSecondaryCode,
                   baseSecSize,
                   rebateTypography.spacingRatio,
                 );
@@ -1176,7 +1200,7 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
                     )}
 
                     {/* Secondary slot (right half on XPan, or odd col on regular 135): small ▸ + secondary code */}
-                    {showSecondary && preset.secondary_code && (
+                    {showSecondary && effectiveSecondaryCode && (
                       <g fillOpacity={palette.textOpacity * 0.9}>
                         {renderForwardTriangle(secTriX, 1.0, 0.72, 0.72)}
                         <text
@@ -1186,7 +1210,7 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
                           fontWeight={Math.min(700, rebateFontWeight)}
                           textAnchor="start"
                         >
-                          {preset.secondary_code}
+                          {effectiveSecondaryCode}
                         </text>
                       </g>
                     )}
@@ -1225,7 +1249,9 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
                   const halfLabel = `${frameNum}A`;
 
                   const frameSeed = hash32(
-                    presetSeedBase ^ hashString32(frameNum) ^ Math.imul(globalIdx + 1, 2654435761),
+                    presetSeedBase ^
+                      deterministicSeedFromString(frameNum) ^
+                      Math.imul(globalIdx + 1, 2654435761),
                   );
 
                   const isKeykode = preset.barcode_style === "keykode_uss128";
@@ -1240,9 +1266,9 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
                       frameSeed,
                     );
                     const footage = 4200 + globalIdx;
-                    const keykodeLabel = preset.keykode_prefix
-                      ? `${preset.keykode_prefix} ${footage}+00`
-                      : `${preset.secondary_code || effectiveLabel} ${footage}+00`;
+                    const keykodeLabel = effectiveKeykodePrefix
+                      ? `${effectiveKeykodePrefix} ${footage}+00`
+                      : `${effectiveSecondaryCode || effectiveLabel} ${footage}+00`;
                     const kkDotX = isXpan ? fx + 25.2 : fx + 19.0;
                     const kkTextX = isXpan
                       ? preset.has_zero_frame_dots
@@ -1487,10 +1513,10 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
                 if (
                   topLabel &&
                   frameIdx % 2 === 1 &&
-                  preset.secondary_code &&
-                  !topLabel.toUpperCase().includes(preset.secondary_code.toUpperCase())
+                  effectiveSecondaryCode &&
+                  !topLabel.includes(effectiveSecondaryCode)
                 ) {
-                  const candidate = `${topLabel}  ${preset.secondary_code}`;
+                  const candidate = `${topLabel}  ${effectiveSecondaryCode}`;
                   const candidateW = estimateTextWidthMm(
                     candidate,
                     MM120_TEXT_SIZE,
@@ -1706,7 +1732,11 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
                     e.preventDefault();
                     setDragOverIdx(globalIdx);
                   }}
-                  onDragLeave={() => setDragOverIdx(null)}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setDragOverIdx((curr) => (curr === globalIdx ? null : curr));
+                    }
+                  }}
                   onDrop={(e) => {
                     e.preventDefault();
                     setDragOverIdx(null);
@@ -1760,7 +1790,11 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
                   e.preventDefault();
                   setDragOverIdx(globalIdx);
                 }}
-                onDragLeave={() => setDragOverIdx(null)}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setDragOverIdx((curr) => (curr === globalIdx ? null : curr));
+                  }
+                }}
                 onDrop={(e) => {
                   e.preventDefault();
                   setDragOverIdx(null);
@@ -1813,6 +1847,17 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
                 onPointerMove={(e) => {
                   const ps = panStateRef.current;
                   if (!ps || ps.frameId !== frame.id) return;
+                  if ((e.buttons & 1) === 0) {
+                    panStateRef.current = null;
+                    try {
+                      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                        e.currentTarget.releasePointerCapture(e.pointerId);
+                      }
+                    } catch {
+                      // ignore
+                    }
+                    return;
+                  }
                   const deltaX = e.clientX - ps.startX;
                   const deltaY = e.clientY - ps.startY;
                   if (Math.abs(deltaX) > 2 || Math.abs(deltaY) > 2) {
@@ -1868,6 +1913,25 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
                     }
                   }
                 }}
+                onPointerCancel={(e) => {
+                  const ps = panStateRef.current;
+                  if (ps && ps.frameId === frame.id) {
+                    panStateRef.current = null;
+                    try {
+                      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                        e.currentTarget.releasePointerCapture(e.pointerId);
+                      }
+                    } catch {
+                      // ignore
+                    }
+                  }
+                }}
+                onLostPointerCapture={() => {
+                  const ps = panStateRef.current;
+                  if (ps && ps.frameId === frame.id) {
+                    panStateRef.current = null;
+                  }
+                }}
                 onClick={(e) => {
                   e.stopPropagation();
                   const rect = e.currentTarget.getBoundingClientRect();
@@ -1896,7 +1960,7 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
                     height: rect.height,
                   };
                   onSelectFrame(frame, gateRect);
-                  onFrameContextMenu?.(frame, e.clientX, e.clientY, gateRect);
+                  onFrameContextMenu?.(frame, e.clientX, e.clientY);
                 }}
               >
                 {/* Clipped image viewport only — markers & notes stay outside clipping */}
@@ -1950,6 +2014,7 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
                     );
                     e.dataTransfer.effectAllowed = "move";
                   }}
+                  onDragEnd={() => setDragOverIdx(null)}
                 >
                   <GripVertical size={11} />
                 </div>
@@ -2021,13 +2086,14 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
                 );
 
                 const splitFontSize = 2.65 * u;
-                const estLabelW = label ? estimateTextWidthMm(label, splitFontSize * 0.84, 0.02) : 0;
+                const estLabelW = label
+                  ? estimateMarkingLabelWidthMm(label, splitFontSize * 0.86, 0.015)
+                  : 0;
                 const sheetSplitX = sheetOffsetX + splitX;
                 const flipLeft =
                   label.length > 0 &&
-                  ((col === rowCols - 1 && rowCols >= 3 && label.length > 14) ||
-                    (sheetSplitX > geom.fullStripW * 0.72 &&
-                      sheetSplitX + 3.6 * u + estLabelW > geom.fullStripW));
+                  sheetSplitX > geom.fullStripW * 0.5 &&
+                  sheetSplitX + 3.6 * u + estLabelW > maxSheetRightMm;
                 // Keep top hook ALWAYS pointing right (`↱`) to indicate "FROM HERE ->" cleanly
                 const elbowPath = buildSplitElbowPath(topStartX, yTop, 1, seed, u);
                 const labelX = flipLeft ? splitX - 2.0 * u : splitX + 3.6 * u;
@@ -2119,10 +2185,14 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
               );
 
               const tickFontSize = 2.45 * u;
-              const estTickLabelW = label ? estimateTextWidthMm(label, tickFontSize * 0.84, 0.02) : 0;
+              const estTickLabelW = label
+                ? estimateMarkingLabelWidthMm(label, tickFontSize * 0.86, 0.015)
+                : 0;
               const sheetCx = sheetOffsetX + cx;
               const tickFlipLeft =
-                label.length > 0 && sheetCx + 1.85 * u + estTickLabelW > geom.fullStripW;
+                label.length > 0 &&
+                sheetCx > geom.fullStripW * 0.5 &&
+                sheetCx + 1.85 * u + estTickLabelW > maxSheetRightMm;
               const tickLabelX = tickFlipLeft ? cx - 1.85 * u : cx + 1.85 * u;
               const tickLabelY = -1.35 * u;
 

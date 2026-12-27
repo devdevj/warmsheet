@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useLayoutEffect, useRef } from "react";
 import {
   CalendarDays,
   Circle,
@@ -84,9 +84,27 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenExportTab,
 }) => {
   const loupeKeyLabel = loupeShortcut.toUpperCase();
+  const headerRef = useRef<HTMLElement | null>(null);
+
+  useLayoutEffect(() => {
+    const el = headerRef.current;
+    if (!el || typeof document === "undefined") return;
+    const syncHeight = () => {
+      const h = Math.max(44, Math.ceil(el.getBoundingClientRect().height));
+      document.documentElement.style.setProperty("--topbar-h", `${h}px`);
+    };
+    syncHeight();
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(syncHeight);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener("resize", syncHeight);
+    return () => window.removeEventListener("resize", syncHeight);
+  }, []);
 
   return (
-    <header className="topbar">
+    <header ref={headerRef} className="topbar">
       {/* LEFT: Brand, CATALOG/STUDIO Switcher, Project Actions */}
       <div className="topbar-group">
         <div className="brand-mark">

@@ -8,7 +8,6 @@
     "core:window:allow-destroy",
     "core:window:allow-close",
     "dialog:default",
-    "fs:default",
     "deep-link:default"
   ]
 }

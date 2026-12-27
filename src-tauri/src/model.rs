@@ -522,6 +522,19 @@ impl Default for WsheetProject {
     }
 }
 
+pub fn sanitize_identifier(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| matches!(c, '/' | '\\' | ':' | '\0'))
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn push_unique_trimmed(list: &mut Vec<String>, raw: &str) {
     let clean = raw.trim();
     if clean.is_empty() {
@@ -575,8 +588,32 @@ impl WsheetProject {
     /// Normalizes UUID, migrates legacy `shot_date`/`camera_lens` fields, merges per-frame
     /// overrides into sheet-level arrays, and keeps legacy summary strings synchronized.
     pub fn normalize_metadata(&mut self) {
-        if self.id.trim().is_empty() {
-            self.id = Uuid::new_v4().to_string();
+        self.id = sanitize_identifier(&self.id).unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        for frame in &mut self.frames {
+            match sanitize_identifier(&frame.id) {
+                Some(clean_id) => {
+                    frame.id = clean_id;
+                }
+                None => {
+                    let new_id = Uuid::new_v4().to_string();
+                    let old_id = std::mem::replace(&mut frame.id, new_id.clone());
+                    if !old_id.is_empty() {
+                        for note in &mut self.notes {
+                            if let NoteAnchor::Frame { frame_id } = &mut note.anchor {
+                                if *frame_id == old_id {
+                                    *frame_id = new_id.clone();
+                                }
+                            }
+                        }
+                        for sm in &mut self.split_markers {
+                            if sm.before_frame_id == old_id {
+                                sm.before_frame_id = new_id.clone();
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Legacy shot_date migration when shot_dates is empty
@@ -1332,5 +1369,81 @@ mod tests {
         assert_eq!(rt.options.tail_burn_width, Some(0.30));
         assert!((rt.options.burn_feather - 0.14).abs() < 1e-6);
         assert!((rt.options.burn_halation - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sanitize_identifier_and_normalize_metadata_replace_unsafe_ids() {
+        assert_eq!(sanitize_identifier("f-01"), Some("f-01".to_string()));
+        assert_eq!(sanitize_identifier("  sheet-abc  "), Some("sheet-abc".to_string()));
+        for bad in ["", "   ", ".", "..", "../evil", "a/b", "a\\b", "C:id", "bad\0id"] {
+            assert_eq!(sanitize_identifier(bad), None, "Expected None for '{bad}'");
+        }
+
+        let mut proj = WsheetProject::default();
+        proj.id = "../escape-sheet".to_string();
+        proj.frames = vec![
+            FrameItem {
+                id: "safe-frame-1".into(),
+                index: 0,
+                frame_number: "1".into(),
+                original_filename: "01.jpg".into(),
+                source_rel_path: None,
+                source_abs_path: None,
+                cached_preview_path: None,
+                cached_source_path: None,
+                source_missing: false,
+                is_live_ingested: false,
+                width: 1200,
+                height: 800,
+                crop: FrameCrop::default(),
+                marker: FrameMarker::default(),
+                shot_date: None,
+                camera: None,
+                lens: None,
+            },
+            FrameItem {
+                id: "sub/dir:bad".into(),
+                index: 1,
+                frame_number: "2".into(),
+                original_filename: "02.jpg".into(),
+                source_rel_path: None,
+                source_abs_path: None,
+                cached_preview_path: None,
+                cached_source_path: None,
+                source_missing: false,
+                is_live_ingested: false,
+                width: 1200,
+                height: 800,
+                crop: FrameCrop::default(),
+                marker: FrameMarker::default(),
+                shot_date: None,
+                camera: None,
+                lens: None,
+            },
+        ];
+        proj.notes.push(MarkerNote::new(
+            "Check".into(),
+            0.5,
+            0.5,
+            NoteAnchor::Frame {
+                frame_id: "sub/dir:bad".into(),
+            },
+            MarkerColor::Red,
+        ));
+
+        proj.normalize_metadata();
+
+        assert!(Uuid::parse_str(&proj.id).is_ok(), "Unsafe project.id should become UUID v4");
+        assert_eq!(proj.frames[0].id, "safe-frame-1");
+        assert!(
+            Uuid::parse_str(&proj.frames[1].id).is_ok(),
+            "Unsafe frame.id should become UUID v4"
+        );
+        assert_eq!(
+            proj.notes[0].anchor,
+            NoteAnchor::Frame {
+                frame_id: proj.frames[1].id.clone()
+            }
+        );
     }
 }

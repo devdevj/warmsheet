@@ -63,10 +63,13 @@ import { TopBar, type AppMode } from "./components/TopBar";
 import {
   FORMAT_META,
   computeCutMarkings,
+  deterministicSeedFromString,
   formatCameraLensSummary,
   formatDatesSummary,
   formatDevelopmentSummary,
+  formatLocalIsoDate,
   getRollMetadataDefaults,
+  isImeComposing,
   normalizeFrameMetaAgainstDefaults,
   rowAlignRightForLayout,
   rowRangeForLayout,
@@ -127,7 +130,7 @@ const FALLBACK_PRESET: FilmStockPreset = {
 };
 
 function createEmptyProject(): WsheetProject {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = formatLocalIsoDate();
   const id =
     typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
       ? crypto.randomUUID()
@@ -288,17 +291,74 @@ const EMPTY_FACETS: CatalogFacets = {
 };
 
 const LOUPE_SHORTCUT_STORAGE_KEY = "warmsheet.loupeShortcut";
+const RESERVED_STUDIO_SHORTCUT_KEYS = new Set(["v", "c", "p", "x", "t", "f", "o", "1", "2"]);
+const LOUPE_BLOCKING_OVERLAY_SELECTOR =
+  '.loupe-mini-bar, .cut-floating-ribbon, .inline-note-editor, .frame-context-menu, .modal-backdrop, .manual-modal-backdrop, .splash-backdrop, [role="dialog"]';
 
 function loadSavedLoupeShortcut(): string {
   try {
     const saved = window.localStorage.getItem(LOUPE_SHORTCUT_STORAGE_KEY);
     if (saved && saved.trim().length === 1) {
-      return saved.trim().toLowerCase();
+      const normalized = saved.trim().toLowerCase();
+      if (!RESERVED_STUDIO_SHORTCUT_KEYS.has(normalized)) {
+        return normalized;
+      }
     }
   } catch {
     // ignore storage errors
   }
   return "l";
+}
+
+function buildRollFilenameSlug(rollTitle: string, fallback: string): string {
+  const slug = rollTitle
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}_-]+/gu, "_")
+    .replace(/^[_-]+|[_-]+$/g, "");
+  return slug || fallback;
+}
+
+function mergeSavedPathsIntoCurrent(
+  current: WsheetProject,
+  saved: WsheetProject,
+): WsheetProject {
+  const savedById = new Map<string, FrameItem>();
+  for (const sf of saved.frames) {
+    savedById.set(sf.id, sf);
+  }
+  return recomputeStats({
+    ...current,
+    id: current.id || saved.id,
+    project_path: saved.project_path,
+    frames: current.frames.map((f) => {
+      const sf = savedById.get(f.id);
+      if (!sf || sf.source_abs_path !== f.source_abs_path) return f;
+      return {
+        ...f,
+        source_rel_path: sf.source_rel_path,
+        cached_preview_path: sf.cached_preview_path ?? f.cached_preview_path,
+        cached_source_path: sf.cached_source_path ?? f.cached_source_path,
+      };
+    }),
+  });
+}
+
+function isGateVisibleInStage(
+  gateRect: { left: number; top: number; width: number; height: number },
+  stageEl: HTMLElement | null,
+): boolean {
+  if (gateRect.width <= 0 || gateRect.height <= 0) return false;
+  if (!stageEl) return true;
+  const sr = stageEl.getBoundingClientRect();
+  const right = gateRect.left + gateRect.width;
+  const bottom = gateRect.top + gateRect.height;
+  return (
+    bottom > sr.top + 8 &&
+    gateRect.top < sr.bottom - 8 &&
+    right > sr.left + 8 &&
+    gateRect.left < sr.right - 8
+  );
 }
 
 type PendingUnsavedAction =
@@ -329,6 +389,8 @@ export function App() {
   const splashDismissedRef = useRef<boolean>(false);
   const splashVisibleRef = useRef<boolean>(true);
   splashVisibleRef.current = splashVisible;
+  const appModeRef = useRef<AppMode>(appMode);
+  appModeRef.current = appMode;
   const [saving, setSaving] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
   const [unsavedModalAction, setUnsavedModalAction] = useState<PendingUnsavedAction | null>(null);
@@ -353,6 +415,7 @@ export function App() {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("film");
   const [selectedFrameId, setSelectedFrameId] = useState<string | null>(null);
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(null);
+  const [ribbonFrameId, setRibbonFrameId] = useState<string | null>(null);
   const [ribbonAnchor, setRibbonAnchor] = useState<RibbonAnchor | null>(null);
   const [frameContextMenu, setFrameContextMenu] = useState<{
     frameId: string;
@@ -372,7 +435,7 @@ export function App() {
   const [receiverStatus, setReceiverStatus] = useState<ReceiverStatus>({
     listening: false,
     endpoint: "http://127.0.0.1:47891",
-    version: "0.2.0",
+    version: "0.2.1",
   });
   const [exporting, setExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState<ExportProgressEvent | null>(null);
@@ -398,6 +461,12 @@ export function App() {
   const lightboxStageRef = useRef<HTMLElement | null>(null);
   const sheetPlateRef = useRef<HTMLDivElement | null>(null);
   const syncTimerRef = useRef<number | null>(null);
+  const editRevisionRef = useRef<number>(0);
+  const syncedRevisionRef = useRef<number>(0);
+  const pendingSyncProjectRef = useRef<WsheetProject | null>(null);
+  const inflightSyncPromiseRef = useRef<Promise<void> | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const activeNoteDragCleanupRef = useRef<(() => void) | null>(null);
   const importBatchStatsRef = useRef<{ added: number; failed: number; lastError: string }>({
     added: 0,
     failed: 0,
@@ -410,15 +479,130 @@ export function App() {
   hasUnsavedRef.current = hasUnsaved;
   const allowCloseRef = useRef<boolean>(false);
 
+  const closeRibbon = useCallback(() => {
+    setRibbonFrameId(null);
+    setRibbonAnchor(null);
+  }, []);
+
+  const openRibbon = useCallback(
+    (
+      frameId: string,
+      rect: { left: number; top: number; width: number; height: number },
+    ) => {
+      setRibbonFrameId(frameId);
+      setRibbonAnchor(
+        isGateVisibleInStage(rect, lightboxStageRef.current) ? { frameId, rect } : null,
+      );
+    },
+    [],
+  );
+
   const toggleToolMode = useCallback((tool: ToolMode) => {
     setToolMode((prev) => (tool === "select" ? "select" : prev === tool ? "select" : tool));
   }, []);
 
   const showToast = useCallback((msg: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setToast(msg);
-    window.setTimeout(() => {
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
       setToast((curr) => (curr === msg ? null : curr));
     }, 3200);
+  }, []);
+
+  const cancelPendingSync = useCallback(() => {
+    if (syncTimerRef.current !== null) {
+      window.clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = null;
+    }
+    pendingSyncProjectRef.current = null;
+  }, []);
+
+  const scheduleProjectSync = useCallback((snapshot: WsheetProject, targetRev: number) => {
+    if (!isTauriRuntime()) return;
+    pendingSyncProjectRef.current = snapshot;
+    if (syncTimerRef.current !== null) {
+      window.clearTimeout(syncTimerRef.current);
+    }
+    syncTimerRef.current = window.setTimeout(() => {
+      syncTimerRef.current = null;
+      const toSend = pendingSyncProjectRef.current;
+      pendingSyncProjectRef.current = null;
+      if (!toSend) return;
+      const p = updateProject(toSend)
+        .then(() => {
+          if (syncedRevisionRef.current < targetRev) {
+            syncedRevisionRef.current = targetRev;
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (inflightSyncPromiseRef.current === p) {
+            inflightSyncPromiseRef.current = null;
+          }
+        });
+      inflightSyncPromiseRef.current = p;
+    }, 120);
+  }, []);
+
+  const flushPendingSync = useCallback(async (): Promise<void> => {
+    if (!isTauriRuntime()) {
+      cancelPendingSync();
+      return;
+    }
+    if (syncTimerRef.current !== null) {
+      window.clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = null;
+    }
+    const snapshot = pendingSyncProjectRef.current;
+    pendingSyncProjectRef.current = null;
+    const prevInflight = inflightSyncPromiseRef.current;
+    if (prevInflight) {
+      await prevInflight.catch(() => {});
+    }
+    if (snapshot) {
+      const targetRev = editRevisionRef.current;
+      const p = updateProject(snapshot)
+        .then(() => {
+          if (syncedRevisionRef.current < targetRev) {
+            syncedRevisionRef.current = targetRev;
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (inflightSyncPromiseRef.current === p) {
+            inflightSyncPromiseRef.current = null;
+          }
+        });
+      inflightSyncPromiseRef.current = p;
+      await p;
+    }
+  }, [cancelPendingSync]);
+
+  const hasUnsyncedFrontendEdits = useCallback((): boolean => {
+    return (
+      syncTimerRef.current !== null ||
+      pendingSyncProjectRef.current !== null ||
+      inflightSyncPromiseRef.current !== null ||
+      editRevisionRef.current !== syncedRevisionRef.current
+    );
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (syncTimerRef.current !== null) {
+        window.clearTimeout(syncTimerRef.current);
+        syncTimerRef.current = null;
+      }
+      pendingSyncProjectRef.current = null;
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+      activeNoteDragCleanupRef.current?.();
+    };
   }, []);
 
   const refreshCatalogMeta = useCallback(async () => {
@@ -449,6 +633,7 @@ export function App() {
 
   const applyCatalogSwitchResult = useCallback(
     async (info: CatalogInfo, customToast?: string) => {
+      cancelPendingSync();
       setCatalogInfo(info);
       if (isTauriRuntime()) {
         try {
@@ -456,7 +641,11 @@ export function App() {
             getProject(),
             getCatalogFacets().catch(() => EMPTY_FACETS),
           ]);
-          setProject(recomputeStats(freshProj));
+          cancelPendingSync();
+          const normalized = recomputeStats(freshProj);
+          latestProjectRef.current = normalized;
+          syncedRevisionRef.current = editRevisionRef.current;
+          setProject(normalized);
           setCatalogFacets(freshFacets);
         } catch (err) {
           console.error("Catalog switch sync error:", err);
@@ -466,7 +655,8 @@ export function App() {
       setUnsavedModalAction(null);
       setSelectedFrameId(null);
       setSelectedNoteId(null);
-      setRibbonAnchor(null);
+      closeRibbon();
+      setFrameContextMenu(null);
       setPendingNote(null);
       setLastExport(null);
       setExportError(null);
@@ -482,24 +672,67 @@ export function App() {
       }
       showToast(customToast ?? `카탈로그 전환됨: ${info.catalog_name} (${info.total_sheets}개 롤)`);
     },
-    [dismissSplashSmoothly, showToast],
+    [cancelPendingSync, closeRibbon, dismissSplashSmoothly, showToast],
   );
 
-  const commitProject = useCallback((updater: (prev: WsheetProject) => WsheetProject) => {
-    setIsDirty(true);
-    setProject((prev) => {
-      const next = recomputeStats(updater(prev));
-      if (isTauriRuntime()) {
-        if (syncTimerRef.current !== null) {
-          window.clearTimeout(syncTimerRef.current);
+  const commitProject = useCallback(
+    (updater: (prev: WsheetProject) => WsheetProject) => {
+      const next = recomputeStats(updater(latestProjectRef.current));
+      latestProjectRef.current = next;
+      editRevisionRef.current += 1;
+      const rev = editRevisionRef.current;
+      setIsDirty(true);
+      setProject(next);
+      scheduleProjectSync(next, rev);
+    },
+    [scheduleProjectSync],
+  );
+
+  const runImportPaths = useCallback(
+    async (paths: string[], initialLabel = "준비 중...") => {
+      if (paths.length === 0) return;
+      await flushPendingSync();
+      const beforeCount = frameCountRef.current;
+      importBatchStatsRef.current = { added: 0, failed: 0, lastError: "" };
+      setImportProgress({
+        completed: 0,
+        total: paths.length,
+        filename: initialLabel,
+        failedCount: 0,
+      });
+      try {
+        const updated = await importImages(paths);
+        const normalized = recomputeStats(updated);
+        latestProjectRef.current = normalized;
+        syncedRevisionRef.current = editRevisionRef.current;
+        setProject(normalized);
+        const actualAdded = Math.max(
+          importBatchStatsRef.current.added,
+          normalized.frames.length - beforeCount,
+        );
+        const failedCount = importBatchStatsRef.current.failed;
+        if (actualAdded > 0) {
+          setIsDirty(true);
+          showToast(
+            failedCount > 0
+              ? `${actualAdded}컷 임포트 완료 (${failedCount}건 실패)`
+              : `${actualAdded}컷 임포트 완료`,
+          );
+        } else {
+          showToast(
+            importBatchStatsRef.current.lastError
+              ? `임포트 실패: ${importBatchStatsRef.current.lastError}`
+              : "임포트된 이미지가 없습니다.",
+          );
         }
-        syncTimerRef.current = window.setTimeout(() => {
-          void updateProject(next).catch(() => {});
-        }, 120);
+      } catch (err) {
+        showToast(`임포트 실패: ${String(err)}`);
+      } finally {
+        setImportProgress(null);
       }
-      return next;
-    });
-  }, []);
+    },
+    [flushPendingSync, showToast],
+  );
 
   // Initial load & Tauri listeners (staged splash boot + startup catalog check)
   useEffect(() => {
@@ -523,7 +756,10 @@ export function App() {
         ]);
         if (cancelled) return;
         if (loadedPresets.length > 0) setPresets(loadedPresets);
-        setProject(recomputeStats(loadedProj));
+        const initialProj = recomputeStats(loadedProj);
+        latestProjectRef.current = initialProj;
+        syncedRevisionRef.current = editRevisionRef.current;
+        setProject(initialProj);
         setInstalledEditors(editors);
 
         setSplashProgress(55);
@@ -535,7 +771,7 @@ export function App() {
         const status = await getReceiverStatus().catch(() => ({
           listening: false,
           endpoint: "http://127.0.0.1:47891",
-          version: "0.2.0",
+          version: "0.2.1",
         }));
         if (cancelled) return;
         setReceiverStatus(status);
@@ -592,37 +828,136 @@ export function App() {
     let unlisteners: Array<() => void> = [];
     void subscribeWarmscanEvents({
       onProjectUpdated: (updated) => {
-        setProject(recomputeStats(updated));
+        if (cancelled) return;
+        const prev = latestProjectRef.current;
+        const isFullReplacement =
+          updated.frames.length === 0 ||
+          Boolean(updated.id && prev.id && updated.id !== prev.id);
+
+        if (isFullReplacement) {
+          cancelPendingSync();
+          const normalized = recomputeStats(updated);
+          latestProjectRef.current = normalized;
+          syncedRevisionRef.current = editRevisionRef.current;
+          setProject(normalized);
+          setSelectedFrameId(null);
+          setSelectedNoteId(null);
+          closeRibbon();
+          setFrameContextMenu(null);
+          setPendingNote(null);
+          setActiveStripIndex(0);
+          if (normalized.frames.length > 0) {
+            setIsDirty(true);
+          }
+          return;
+        }
+
+        if (!hasUnsyncedFrontendEdits() && prev.frames.length === 0) {
+          const normalized = recomputeStats(updated);
+          latestProjectRef.current = normalized;
+          setProject(normalized);
+          return;
+        }
+
+        // Preserve frontend roll metadata, options, notes, split_markers, and existing frame edits;
+        // only append any newly ingested frames not yet present in frontend state.
+        const existingIds = new Set(prev.frames.map((f) => f.id));
+        const newFrames = updated.frames.filter((f) => !existingIds.has(f.id));
+        if (newFrames.length > 0) {
+          const next = recomputeStats({
+            ...prev,
+            frames: [...prev.frames, ...newFrames],
+          });
+          latestProjectRef.current = next;
+          setProject(next);
+          if (hasUnsyncedFrontendEdits()) {
+            scheduleProjectSync(next, editRevisionRef.current);
+          }
+        }
       },
       onFrameIngested: (frame) => {
+        if (cancelled) return;
+        const prev = latestProjectRef.current;
+        if (!prev.frames.some((f) => f.id === frame.id)) {
+          const next = recomputeStats({
+            ...prev,
+            frames: [...prev.frames, frame],
+          });
+          latestProjectRef.current = next;
+          setProject(next);
+          if (hasUnsyncedFrontendEdits()) {
+            scheduleProjectSync(next, editRevisionRef.current);
+          }
+        }
         setIsDirty(true);
         showToast(`Warmscan live ingest: #${frame.frame_number} (${frame.original_filename})`);
       },
       onSessionStarted: (proj) => {
+        if (cancelled) return;
+        const prev = latestProjectRef.current;
+        if (proj.frames.length === 0 || !hasUnsyncedFrontendEdits()) {
+          cancelPendingSync();
+          const normalized = recomputeStats(proj);
+          latestProjectRef.current = normalized;
+          syncedRevisionRef.current = editRevisionRef.current;
+          setProject(normalized);
+          if (proj.frames.length === 0) {
+            setSelectedFrameId(null);
+            setSelectedNoteId(null);
+            closeRibbon();
+            setFrameContextMenu(null);
+            setPendingNote(null);
+            setActiveStripIndex(0);
+          }
+        } else {
+          const existingIds = new Set(prev.frames.map((f) => f.id));
+          const extraFrames = proj.frames.filter((f) => !existingIds.has(f.id));
+          if (extraFrames.length > 0) {
+            const merged = recomputeStats({
+              ...prev,
+              frames: [...prev.frames, ...extraFrames],
+            });
+            latestProjectRef.current = merged;
+            setProject(merged);
+            scheduleProjectSync(merged, editRevisionRef.current);
+          }
+        }
         setIsDirty(true);
         showToast(`Warmscan session started: ${proj.roll_title}`);
       },
     }).then((fns) => {
+      if (cancelled) {
+        fns.forEach((f) => f());
+        return;
+      }
       unlisteners = fns;
     });
 
     let unlistenExportProgress: (() => void) | null = null;
     void subscribeExportProgress((ev) => {
-      setExportProgress(ev);
+      if (!cancelled) setExportProgress(ev);
     }).then((fn) => {
+      if (cancelled) {
+        fn?.();
+        return;
+      }
       unlistenExportProgress = fn;
     });
 
     let unlistenCatalogSwitched: (() => void) | null = null;
     void subscribeCatalogSwitched((info) => {
-      void applyCatalogSwitchResult(info);
+      if (!cancelled) void applyCatalogSwitchResult(info);
     }).then((fn) => {
+      if (cancelled) {
+        fn?.();
+        return;
+      }
       unlistenCatalogSwitched = fn;
     });
 
     let unlistenOpenAbout: (() => void) | null = null;
     void subscribeOpenAbout(() => {
-      if (!splashVisibleRef.current) {
+      if (!cancelled && !splashVisibleRef.current) {
         setManualOpen(false);
         setAboutOpen(true);
         void getReceiverStatus()
@@ -632,21 +967,30 @@ export function App() {
           .catch(() => {});
       }
     }).then((fn) => {
+      if (cancelled) {
+        fn?.();
+        return;
+      }
       unlistenOpenAbout = fn;
     });
 
     let unlistenOpenManual: (() => void) | null = null;
     void subscribeOpenManual(() => {
-      if (!splashVisibleRef.current) {
+      if (!cancelled && !splashVisibleRef.current) {
         setAboutOpen(false);
         setManualOpen(true);
       }
     }).then((fn) => {
+      if (cancelled) {
+        fn?.();
+        return;
+      }
       unlistenOpenManual = fn;
     });
 
     let unlistenImportProgress: (() => void) | null = null;
     void subscribeImportProgress((ev: ImportProgressEvent) => {
+      if (cancelled) return;
       if (ev.error) {
         importBatchStatsRef.current.failed += 1;
         importBatchStatsRef.current.lastError = ev.error;
@@ -655,11 +999,13 @@ export function App() {
       if (ev.frame) {
         importBatchStatsRef.current.added += 1;
         const incoming = ev.frame;
-        setProject((prev) => {
-          if (prev.frames.some((f) => f.id === incoming.id)) return prev;
+        const prev = latestProjectRef.current;
+        if (!prev.frames.some((f) => f.id === incoming.id)) {
           const merged = [...prev.frames, incoming].sort((a, b) => a.index - b.index);
-          return recomputeStats({ ...prev, frames: merged });
-        });
+          const next = recomputeStats({ ...prev, frames: merged });
+          latestProjectRef.current = next;
+          setProject(next);
+        }
       }
       setImportProgress({
         completed: ev.completed,
@@ -668,46 +1014,34 @@ export function App() {
         failedCount: importBatchStatsRef.current.failed,
       });
     }).then((fn) => {
+      if (cancelled) {
+        fn?.();
+        return;
+      }
       unlistenImportProgress = fn;
     });
 
     let unlistenDrop: (() => void) | null = null;
     void subscribeFileDrop(
-      (hovering) => setIsDraggingFiles(hovering),
-      async (paths) => {
-        const beforeCount = frameCountRef.current;
-        importBatchStatsRef.current = { added: 0, failed: 0, lastError: "" };
-        setImportProgress({ completed: 0, total: paths.length, filename: "준비 중...", failedCount: 0 });
-        try {
-          const updated = await importImages(paths);
-          const normalized = recomputeStats(updated);
-          setProject(normalized);
-          const actualAdded = Math.max(
-            importBatchStatsRef.current.added,
-            normalized.frames.length - beforeCount,
-          );
-          const failedCount = importBatchStatsRef.current.failed;
-          if (actualAdded > 0) {
-            setIsDirty(true);
-            showToast(
-              failedCount > 0
-                ? `${actualAdded}컷 임포트 완료 (${failedCount}건 실패)`
-                : `${actualAdded}컷 임포트 완료`,
-            );
-          } else {
-            showToast(
-              importBatchStatsRef.current.lastError
-                ? `임포트 실패: ${importBatchStatsRef.current.lastError}`
-                : "임포트된 이미지가 없습니다.",
-            );
-          }
-        } catch (err) {
-          showToast(`임포트 실패: ${String(err)}`);
-        } finally {
-          setImportProgress(null);
+      (hovering) => {
+        if (cancelled || splashVisibleRef.current || appModeRef.current === "catalog") {
+          setIsDraggingFiles(false);
+          return;
         }
+        setIsDraggingFiles(hovering);
+      },
+      async (paths) => {
+        setIsDraggingFiles(false);
+        if (cancelled || splashVisibleRef.current || appModeRef.current === "catalog") {
+          return;
+        }
+        await runImportPaths(paths, "준비 중...");
       },
     ).then((fn) => {
+      if (cancelled) {
+        fn?.();
+        return;
+      }
       unlistenDrop = fn;
     });
 
@@ -722,7 +1056,16 @@ export function App() {
       unlistenImportProgress?.();
       unlistenDrop?.();
     };
-  }, [applyCatalogSwitchResult, dismissSplashSmoothly, showToast]);
+  }, [
+    applyCatalogSwitchResult,
+    cancelPendingSync,
+    closeRibbon,
+    dismissSplashSmoothly,
+    hasUnsyncedFrontendEdits,
+    runImportPaths,
+    scheduleProjectSync,
+    showToast,
+  ]);
 
   // Block default WebView right-click menu globally, while preserving copy/paste inside text inputs
   useEffect(() => {
@@ -802,6 +1145,9 @@ export function App() {
   );
 
   const totalStrips = totalRowsForLayout(project.layout, project.frames.length);
+  const computedCutMarkings = useMemo(() => computeCutMarkings(project), [project]);
+  const hasSplitMarkings = computedCutMarkings.length > 0;
+  const loupeLayoutKey = `${viewMode}:${activeStripIndex}:${project.layout.cut_anchor ?? "start"}:${project.layout.target_frame_count ?? "auto"}:${project.options.analog_feel}:${project.options.show_header_metadata}:${hasSplitMarkings}`;
 
   // Auto-detect optical contact print leader / tail burn width on first & last frame
   const burnBleedMode = project.options.burn_bleed_mode ?? "auto";
@@ -870,14 +1216,14 @@ export function App() {
     burnBleedMode === "off"
       ? 0
       : burnBleedMode === "manual"
-        ? project.options.leader_burn_width ?? 0
+        ? Math.max(0, Math.min(0.85, project.options.leader_burn_width ?? 0))
         : detectedBurn.leader_ratio;
 
   const effectiveTailBurn =
     burnBleedMode === "off"
       ? 0
       : burnBleedMode === "manual"
-        ? project.options.tail_burn_width ?? 0
+        ? Math.max(0, Math.min(0.85, project.options.tail_burn_width ?? 0))
         : detectedBurn.tail_ratio;
 
   const effectiveBurnFeather = project.options.burn_feather ?? 0.09;
@@ -889,16 +1235,18 @@ export function App() {
     }
   }, [activeStripIndex, totalStrips]);
 
-  // Keep top-level note overlay coordinates & floating ribbon synced on resize/layout change
+  // Keep top-level note overlay coordinates synced on resize/layout/strip/option change
   useEffect(() => {
     if (appMode !== "studio") return;
     const bump = () => setNoteOverlayTick((t) => t + 1);
     const raf = window.requestAnimationFrame(bump);
     const plate = sheetPlateRef.current;
+    const stage = lightboxStageRef.current;
     let ro: ResizeObserver | null = null;
-    if (plate && typeof ResizeObserver !== "undefined") {
+    if (typeof ResizeObserver !== "undefined") {
       ro = new ResizeObserver(bump);
-      ro.observe(plate);
+      if (plate) ro.observe(plate);
+      if (stage) ro.observe(stage);
     }
     window.addEventListener("resize", bump);
     return () => {
@@ -910,54 +1258,84 @@ export function App() {
     appMode,
     viewMode,
     activeStripIndex,
+    loupeActive,
     project.format,
     project.layout.cols,
     project.layout.rows,
     project.layout.target_frame_count,
     project.layout.cut_anchor,
-    project.frames.length,
+    project.options.analog_feel,
+    project.options.show_header_metadata,
+    hasSplitMarkings,
+    project.frames,
     project.notes.length,
   ]);
 
-  // Reposition floating ribbon when stage scrolls, viewport resizes, or layout changes
+  // Reposition floating ribbon when stage scrolls, viewport/plate resizes, or layout changes;
+  // hide ribbonAnchor when the selected cut scrolls out of .lightbox-stage so it never covers TopBar
   useEffect(() => {
-    if (!ribbonAnchor || appMode !== "studio") return;
+    if (!ribbonFrameId || appMode !== "studio") return;
     const syncRibbonRect = () => {
       const gate = sheetPlateRef.current?.querySelector(
-        `.frame-gate[data-frame-id="${CSS.escape(ribbonAnchor.frameId)}"]`,
+        `.frame-gate[data-frame-id="${CSS.escape(ribbonFrameId)}"]`,
       ) as HTMLElement | null;
       if (!gate) {
+        setRibbonFrameId(null);
         setRibbonAnchor(null);
         return;
       }
       const r = gate.getBoundingClientRect();
-      setRibbonAnchor((prev) =>
-        prev && prev.frameId === ribbonAnchor.frameId
-          ? {
-              frameId: prev.frameId,
-              rect: { left: r.left, top: r.top, width: r.width, height: r.height },
-            }
-          : prev,
-      );
+      const rect = { left: r.left, top: r.top, width: r.width, height: r.height };
+      if (!isGateVisibleInStage(rect, lightboxStageRef.current)) {
+        setRibbonAnchor((prev) => (prev === null ? prev : null));
+        return;
+      }
+      setRibbonAnchor((prev) => {
+        if (
+          prev &&
+          prev.frameId === ribbonFrameId &&
+          Math.abs(prev.rect.left - rect.left) < 0.5 &&
+          Math.abs(prev.rect.top - rect.top) < 0.5 &&
+          Math.abs(prev.rect.width - rect.width) < 0.5 &&
+          Math.abs(prev.rect.height - rect.height) < 0.5
+        ) {
+          return prev;
+        }
+        return { frameId: ribbonFrameId, rect };
+      });
     };
     const raf = window.requestAnimationFrame(syncRibbonRect);
     const stage = lightboxStageRef.current;
+    const plate = sheetPlateRef.current;
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(syncRibbonRect);
+      if (plate) ro.observe(plate);
+      if (stage) ro.observe(stage);
+    }
     stage?.addEventListener("scroll", syncRibbonRect, { passive: true });
     window.addEventListener("resize", syncRibbonRect);
     return () => {
       window.cancelAnimationFrame(raf);
+      ro?.disconnect();
       stage?.removeEventListener("scroll", syncRibbonRect);
       window.removeEventListener("resize", syncRibbonRect);
     };
   }, [
     appMode,
-    ribbonAnchor?.frameId,
+    ribbonFrameId,
+    viewMode,
+    activeStripIndex,
+    loupeActive,
     project.format,
     project.layout.cols,
     project.layout.rows,
     project.layout.target_frame_count,
     project.layout.cut_anchor,
-    project.frames.length,
+    project.options.analog_feel,
+    project.options.show_header_metadata,
+    hasSplitMarkings,
+    project.frames,
   ]);
 
   // 60fps stage-wide pointer & wheel tracking for the seamless WebGL optical loupe
@@ -1006,7 +1384,7 @@ export function App() {
       }
 
       const el = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
-      if (el?.closest(".loupe-mini-bar, .cut-floating-ribbon, .inline-note-editor")) {
+      if (el?.closest(LOUPE_BLOCKING_OVERLAY_SELECTOR)) {
         loupeCursorRef.current = {
           clientX: e.clientX,
           clientY: e.clientY,
@@ -1028,7 +1406,18 @@ export function App() {
     };
 
     const onWheel = (e: WheelEvent) => {
-      if (!loupeCursorRef.current.inStage) return;
+      if (
+        !loupeCursorRef.current.inStage ||
+        document.querySelector(
+          '.frame-context-menu, .modal-backdrop, .manual-modal-backdrop, .splash-backdrop, [role="dialog"]',
+        )
+      ) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (target?.closest(LOUPE_BLOCKING_OVERLAY_SELECTOR)) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       setLoupeMag((curr) => {
@@ -1057,48 +1446,24 @@ export function App() {
     }
     const paths = await pickImageFilesDialog();
     if (paths.length === 0) return;
-    const beforeCount = frameCountRef.current;
-    importBatchStatsRef.current = { added: 0, failed: 0, lastError: "" };
-    setImportProgress({ completed: 0, total: paths.length, filename: "디코딩 중...", failedCount: 0 });
-    try {
-      const updated = await importImages(paths);
-      const normalized = recomputeStats(updated);
-      setProject(normalized);
-      const actualAdded = Math.max(
-        importBatchStatsRef.current.added,
-        normalized.frames.length - beforeCount,
-      );
-      const failedCount = importBatchStatsRef.current.failed;
-      if (actualAdded > 0) {
-        setIsDirty(true);
-        showToast(
-          failedCount > 0
-            ? `${actualAdded}컷 임포트 완료 (${failedCount}건 실패)`
-            : `${actualAdded}컷 임포트 완료`,
-        );
-      } else {
-        showToast(
-          importBatchStatsRef.current.lastError
-            ? `임포트 실패: ${importBatchStatsRef.current.lastError}`
-            : "임포트된 이미지가 없습니다.",
-        );
-      }
-    } catch (err) {
-      showToast(`임포트 실패: ${String(err)}`);
-    } finally {
-      setImportProgress(null);
-    }
-  }, [showToast]);
+    await runImportPaths(paths, "디코딩 중...");
+  }, [runImportPaths, showToast]);
 
   const performNewProject = useCallback(async () => {
+    cancelPendingSync();
     try {
       const fresh = isTauriRuntime() ? await newProject() : createEmptyProject();
-      setProject(recomputeStats(fresh));
+      cancelPendingSync();
+      const normalized = recomputeStats(fresh);
+      latestProjectRef.current = normalized;
+      syncedRevisionRef.current = editRevisionRef.current;
+      setProject(normalized);
       setIsDirty(false);
       setUnsavedModalAction(null);
       setSelectedFrameId(null);
       setSelectedNoteId(null);
-      setRibbonAnchor(null);
+      closeRibbon();
+      setFrameContextMenu(null);
       setPendingNote(null);
       setLastExport(null);
       setExportError(null);
@@ -1109,7 +1474,7 @@ export function App() {
     } catch (err) {
       showToast(`New project failed: ${String(err)}`);
     }
-  }, [showToast]);
+  }, [cancelPendingSync, closeRibbon, showToast]);
 
   const requestNewProject = useCallback(() => {
     if (hasUnsavedRef.current) {
@@ -1231,51 +1596,94 @@ export function App() {
     await handleSplashOpenPath(picked);
   }, [handleSplashOpenPath]);
 
-  const handleOpenProject = useCallback(async () => {
+  const performOpenProject = useCallback(async () => {
     if (!isTauriRuntime()) return;
     const path = await openWsheetDialog();
     if (!path) return;
+    cancelPendingSync();
     try {
       const loaded = await openWsheetProject(path);
-      setProject(recomputeStats(loaded));
+      cancelPendingSync();
+      const normalized = recomputeStats(loaded);
+      latestProjectRef.current = normalized;
+      syncedRevisionRef.current = editRevisionRef.current;
+      setProject(normalized);
       setIsDirty(false);
       setSelectedFrameId(null);
       setSelectedNoteId(null);
+      closeRibbon();
+      setFrameContextMenu(null);
+      setPendingNote(null);
+      setLastExport(null);
+      setExportError(null);
+      setExportProgress(null);
+      setActiveStripIndex(0);
       setAppMode("studio");
       showToast(`Opened ${path.split(/[\\/]/).pop()}`);
     } catch (err) {
       showToast(`Open failed: ${String(err)}`);
     }
-  }, [showToast]);
+  }, [cancelPendingSync, closeRibbon, showToast]);
+
+  const handleOpenProject = useCallback(() => {
+    if (!isTauriRuntime()) return;
+    guardUnsavedThen("다른 시트(.wsheet) 열기", performOpenProject);
+  }, [guardUnsavedThen, performOpenProject]);
 
   const handleOpenCatalogSheet = useCallback(
-    async (entry: CatalogSheetEntry) => {
+    (entry: CatalogSheetEntry) => {
       if (!isTauriRuntime()) return;
-      try {
-        const loaded = await openWsheetProject(entry.wsheet_path);
-        setProject(recomputeStats(loaded));
-        setIsDirty(false);
-        setSelectedFrameId(null);
-        setSelectedNoteId(null);
-        setPendingNote(null);
-        setActiveStripIndex(0);
-        setAppMode("studio");
-        showToast(`열림: ${loaded.roll_title}`);
-      } catch (err) {
-        showToast(`시트 열기 실패: ${String(err)}`);
-      }
+      guardUnsavedThen(`'${entry.roll_title || "UNTITLED"}' 시트 열기`, async () => {
+        cancelPendingSync();
+        try {
+          const loaded = await openWsheetProject(entry.wsheet_path);
+          cancelPendingSync();
+          const normalized = recomputeStats(loaded);
+          latestProjectRef.current = normalized;
+          syncedRevisionRef.current = editRevisionRef.current;
+          setProject(normalized);
+          setIsDirty(false);
+          setSelectedFrameId(null);
+          setSelectedNoteId(null);
+          closeRibbon();
+          setFrameContextMenu(null);
+          setPendingNote(null);
+          setLastExport(null);
+          setExportError(null);
+          setExportProgress(null);
+          setActiveStripIndex(0);
+          setAppMode("studio");
+          showToast(`열림: ${loaded.roll_title}`);
+        } catch (err) {
+          showToast(`시트 열기 실패: ${String(err)}`);
+        }
+      });
     },
-    [showToast],
+    [cancelPendingSync, closeRibbon, guardUnsavedThen, showToast],
   );
 
   // Default SAVE (⌘S) saves directly into managed WarmSheet Library + thumbnail + SQLite catalog
   const handleSaveProject = useCallback(async (): Promise<boolean> => {
     if (!isTauriRuntime()) return false;
+    await flushPendingSync();
+    const revBefore = editRevisionRef.current;
+    const snapshot = latestProjectRef.current;
     setSaving(true);
     try {
-      const saved = await saveSheetToCatalog(project);
-      setProject(recomputeStats(saved));
-      setIsDirty(false);
+      const saved = await saveSheetToCatalog(snapshot);
+      if (editRevisionRef.current === revBefore) {
+        const normalized = recomputeStats(saved);
+        latestProjectRef.current = normalized;
+        syncedRevisionRef.current = revBefore;
+        setProject(normalized);
+        setIsDirty(false);
+      } else {
+        const merged = mergeSavedPathsIntoCurrent(latestProjectRef.current, saved);
+        latestProjectRef.current = merged;
+        setProject(merged);
+        setIsDirty(true);
+        scheduleProjectSync(merged, editRevisionRef.current);
+      }
       await refreshCatalogMeta();
       showToast(`카탈로그 라이브러리에 저장됨: ${saved.roll_title}`);
       return true;
@@ -1285,7 +1693,7 @@ export function App() {
     } finally {
       setSaving(false);
     }
-  }, [project, refreshCatalogMeta, showToast]);
+  }, [flushPendingSync, refreshCatalogMeta, scheduleProjectSync, showToast]);
 
   const handleSaveAndNew = useCallback(async () => {
     const ok = await handleSaveProject();
@@ -1359,17 +1767,29 @@ export function App() {
   // External SAVE AS (.wsheet) dialog for exporting a standalone project file anywhere
   const handleSaveAsProject = useCallback(async () => {
     if (!isTauriRuntime()) return;
-    const defaultSlug = project.roll_title
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "_")
-      .replace(/^_|_$/g, "");
-    const targetPath = await saveWsheetDialog(defaultSlug || "warmsheet_roll");
+    await flushPendingSync();
+    const defaultSlug = buildRollFilenameSlug(latestProjectRef.current.roll_title, "warmsheet_roll");
+    const targetPath = await saveWsheetDialog(defaultSlug);
     if (!targetPath) return;
+    await flushPendingSync();
+    const revBefore = editRevisionRef.current;
+    const snapshot = latestProjectRef.current;
     setSaving(true);
     try {
-      const saved = await saveWsheetProject(targetPath, project);
-      setProject(recomputeStats(saved));
-      setIsDirty(false);
+      const saved = await saveWsheetProject(targetPath, snapshot);
+      if (editRevisionRef.current === revBefore) {
+        const normalized = recomputeStats(saved);
+        latestProjectRef.current = normalized;
+        syncedRevisionRef.current = revBefore;
+        setProject(normalized);
+        setIsDirty(false);
+      } else {
+        const merged = mergeSavedPathsIntoCurrent(latestProjectRef.current, saved);
+        latestProjectRef.current = merged;
+        setProject(merged);
+        setIsDirty(true);
+        scheduleProjectSync(merged, editRevisionRef.current);
+      }
       await refreshCatalogMeta();
       showToast(`외부 .wsheet 저장 및 카탈로그 등록 완료`);
     } catch (err) {
@@ -1377,32 +1797,40 @@ export function App() {
     } finally {
       setSaving(false);
     }
-  }, [project, refreshCatalogMeta, showToast]);
+  }, [flushPendingSync, refreshCatalogMeta, scheduleProjectSync, showToast]);
 
   const handleRelinkSingle = useCallback(
     async (frameId: string) => {
       if (!isTauriRuntime()) return;
       const newPath = await pickSingleImageDialog();
       if (!newPath) return;
+      await flushPendingSync();
       try {
         const updated = await relinkSingleFrame(frameId, newPath);
-        setProject(recomputeStats(updated));
+        const normalized = recomputeStats(updated);
+        latestProjectRef.current = normalized;
+        syncedRevisionRef.current = editRevisionRef.current;
+        setProject(normalized);
         setIsDirty(true);
         showToast("원본 파일이 다시 연결되었습니다.");
       } catch (err) {
         showToast(`Relink failed: ${String(err)}`);
       }
     },
-    [showToast],
+    [flushPendingSync, showToast],
   );
 
   const handleRelinkFolder = useCallback(async () => {
     if (!isTauriRuntime()) return;
     const folder = await pickFolderDialog();
     if (!folder) return;
+    await flushPendingSync();
     try {
       const res = await relinkFolderBatch(folder);
-      setProject(recomputeStats(res.project));
+      const normalized = recomputeStats(res.project);
+      latestProjectRef.current = normalized;
+      syncedRevisionRef.current = editRevisionRef.current;
+      setProject(normalized);
       if (res.report.relinked_count > 0) setIsDirty(true);
       showToast(
         `폴더 일괄 연결: ${res.report.relinked_count}개 연결됨 (미연결 ${res.report.still_missing_count}개)`,
@@ -1410,30 +1838,33 @@ export function App() {
     } catch (err) {
       showToast(`Folder relink failed: ${String(err)}`);
     }
-  }, [showToast]);
+  }, [flushPendingSync, showToast]);
 
   const handleExport = useCallback(
     async (format: ExportFormat, resolution: ExportResolution) => {
       if (!isTauriRuntime() || exporting) return;
+      await flushPendingSync();
       const ext = format === "jpeg" ? "jpg" : format;
-      const slug = project.roll_title
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "_")
-        .replace(/^_|_$/g, "");
-      const outPath = await saveExportDialog(slug || "warmsheet_contact_sheet", ext);
+      const slug = buildRollFilenameSlug(
+        latestProjectRef.current.roll_title,
+        "warmsheet_contact_sheet",
+      );
+      const outPath = await saveExportDialog(slug, ext);
       if (!outPath) return;
 
+      await flushPendingSync();
+      const snapshot = latestProjectRef.current;
       setExporting(true);
       setExportError(null);
       setExportProgress({
         stage: "frames",
         completed: 0,
-        total: project.frames.length,
+        total: snapshot.frames.length,
         percent: 2,
-        message: `RENDERING FRAMES 0/${project.frames.length}`,
+        message: `RENDERING FRAMES 0/${snapshot.frames.length}`,
       });
       try {
-        const result = await exportContactSheet(project, {
+        const result = await exportContactSheet(snapshot, {
           output_path: outPath,
           format,
           resolution,
@@ -1450,12 +1881,76 @@ export function App() {
         }, 1200);
       }
     },
-    [exporting, project, showToast],
+    [exporting, flushPendingSync, showToast],
   );
 
   // Keyboard shortcuts (Custom Loupe key, C/P/X/T toggle-OFF tools, Esc)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+
+      const target = e.target as HTMLElement | null;
+      const isEditableTarget = Boolean(
+        target &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT" ||
+            target.isContentEditable ||
+            Boolean(target.closest('input, textarea, select, [contenteditable="true"]'))),
+      );
+      const noMod = !e.metaKey && !e.ctrlKey && !e.altKey;
+
+      if (splashVisible) {
+        return;
+      }
+
+      if (manualOpen) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setManualOpen(false);
+          return;
+        }
+        if (!isEditableTarget && noMod && (e.key === "F1" || e.key === "?")) {
+          e.preventDefault();
+          setManualOpen(false);
+        }
+        return;
+      }
+
+      if (aboutOpen) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setAboutOpen(false);
+          return;
+        }
+        if (!isEditableTarget && noMod && (e.key === "F1" || e.key === "?")) {
+          e.preventDefault();
+          setAboutOpen(false);
+          setManualOpen(true);
+        }
+        return;
+      }
+
+      if (unsavedModalAction !== null) {
+        if (e.key === "Escape" && !saving) {
+          e.preventDefault();
+          setUnsavedModalAction(null);
+        }
+        return;
+      }
+
+      if (document.querySelector('[role="dialog"], .modal-backdrop')) {
+        return;
+      }
+
+      if (frameContextMenu) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setFrameContextMenu(null);
+        }
+        return;
+      }
+
       // Interactive shortcut capture for the Loupe hotkey
       if (recordingLoupeKey) {
         e.preventDefault();
@@ -1464,9 +1959,13 @@ export function App() {
           setRecordingLoupeKey(false);
           return;
         }
-        if (e.metaKey || e.ctrlKey || e.altKey) return;
+        if (!noMod) return;
         const raw = e.key.trim().toLowerCase();
         if (raw.length === 1 && /^[a-z0-9`\-=[\]\\;',./]$/.test(raw)) {
+          if (RESERVED_STUDIO_SHORTCUT_KEYS.has(raw)) {
+            showToast(`[${raw.toUpperCase()}] 키는 이미 예약된 스튜디오 단축키입니다. 다른 키를 선택하세요.`);
+            return;
+          }
           setLoupeShortcut(raw);
           try {
             window.localStorage.setItem(LOUPE_SHORTCUT_STORAGE_KEY, raw);
@@ -1479,60 +1978,30 @@ export function App() {
         return;
       }
 
-      if (manualOpen && e.key === "Escape") {
-        e.preventDefault();
-        setManualOpen(false);
+      if (isEditableTarget) {
         return;
       }
 
-      if (aboutOpen && e.key === "Escape") {
-        e.preventDefault();
-        setAboutOpen(false);
-        return;
-      }
-
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-
-      if (
-        !splashVisibleRef.current &&
-        !e.metaKey &&
-        !e.ctrlKey &&
-        !e.altKey &&
-        (e.key === "F1" || e.key === "?")
-      ) {
+      if (noMod && (e.key === "F1" || e.key === "?")) {
         e.preventDefault();
         setAboutOpen(false);
         setManualOpen((prev) => !prev);
         return;
       }
+
       const key = e.key.toLowerCase();
-      if ((e.metaKey || e.ctrlKey) && key === "s") {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && key === "s") {
         if (appMode === "studio") {
           e.preventDefault();
           void handleSaveProject();
         }
-      } else if ((e.metaKey || e.ctrlKey) && key === "o") {
+      } else if ((e.metaKey || e.ctrlKey) && !e.altKey && key === "o") {
         e.preventDefault();
-        void handleOpenProject();
-      } else if (
-        appMode === "studio" &&
-        !e.metaKey &&
-        !e.ctrlKey &&
-        !e.altKey &&
-        key === loupeShortcut
-      ) {
+        handleOpenProject();
+      } else if (appMode === "studio" && noMod && key === loupeShortcut) {
         e.preventDefault();
         setLoupeActive((prev) => !prev);
-      } else if (appMode === "studio" && loupeActive && key === "f") {
+      } else if (appMode === "studio" && noMod && loupeActive && key === "f") {
         e.preventDefault();
         setLoupeOptical((prev) => {
           const next = !prev;
@@ -1541,6 +2010,7 @@ export function App() {
         });
       } else if (
         appMode === "studio" &&
+        noMod &&
         loupeActive &&
         (key === "p" || key === "o") &&
         loupeCursorRef.current.hoveredFrameId
@@ -1558,6 +2028,7 @@ export function App() {
         }));
       } else if (
         appMode === "studio" &&
+        noMod &&
         loupeActive &&
         key === "x" &&
         loupeCursorRef.current.hoveredFrameId
@@ -1573,43 +2044,29 @@ export function App() {
             return { ...f, marker: { ...f.marker, kind: nextKind, color: activePenColor } };
           }),
         }));
-      } else if (appMode === "studio" && e.key === "1") {
+      } else if (appMode === "studio" && noMod && e.key === "1") {
+        e.preventDefault();
         setViewMode("grid");
-      } else if (appMode === "studio" && e.key === "2") {
+      } else if (appMode === "studio" && noMod && e.key === "2") {
+        e.preventDefault();
         setViewMode("strip");
-      } else if (appMode === "studio" && !e.metaKey && !e.ctrlKey && !e.altKey && key === "v") {
+      } else if (appMode === "studio" && noMod && key === "v") {
         e.preventDefault();
         setToolMode("select");
-      } else if (appMode === "studio" && !e.metaKey && !e.ctrlKey && !e.altKey && key === "c") {
+      } else if (appMode === "studio" && noMod && key === "c") {
         e.preventDefault();
         toggleToolMode("crop");
-      } else if (appMode === "studio" && !e.metaKey && !e.ctrlKey && !e.altKey && key === "p") {
+      } else if (appMode === "studio" && noMod && key === "p") {
         e.preventDefault();
         toggleToolMode("pick");
-      } else if (appMode === "studio" && !e.metaKey && !e.ctrlKey && !e.altKey && key === "x") {
+      } else if (appMode === "studio" && noMod && key === "x") {
         e.preventDefault();
         toggleToolMode("reject");
-      } else if (appMode === "studio" && !e.metaKey && !e.ctrlKey && !e.altKey && key === "t") {
+      } else if (appMode === "studio" && noMod && key === "t") {
         e.preventDefault();
         toggleToolMode("note");
       } else if (e.key === "Escape") {
-        if (manualOpen) {
-          setManualOpen(false);
-          return;
-        }
-        if (aboutOpen) {
-          setAboutOpen(false);
-          return;
-        }
-        if (frameContextMenu) {
-          setFrameContextMenu(null);
-          return;
-        }
-        if (unsavedModalAction || recordingLoupeKey || loupeActive || pendingNote) {
-          if (!saving) {
-            setUnsavedModalAction(null);
-          }
-          setRecordingLoupeKey(false);
+        if (loupeActive || pendingNote) {
           setLoupeActive(false);
           setPendingNote(null);
           if (toolMode !== "select") {
@@ -1618,13 +2075,13 @@ export function App() {
         } else if (toolMode !== "select") {
           setToolMode("select");
         } else {
-          setRibbonAnchor(null);
+          closeRibbon();
           setSelectedFrameId(null);
           setSelectedNoteId(null);
         }
-      } else if (appMode === "studio" && viewMode === "strip" && e.key === "ArrowLeft") {
+      } else if (appMode === "studio" && noMod && viewMode === "strip" && e.key === "ArrowLeft") {
         setActiveStripIndex((i) => Math.max(0, i - 1));
-      } else if (appMode === "studio" && viewMode === "strip" && e.key === "ArrowRight") {
+      } else if (appMode === "studio" && noMod && viewMode === "strip" && e.key === "ArrowRight") {
         setActiveStripIndex((i) => Math.min(totalStrips - 1, i + 1));
       }
     };
@@ -1634,6 +2091,7 @@ export function App() {
     aboutOpen,
     activePenColor,
     appMode,
+    closeRibbon,
     commitProject,
     frameContextMenu,
     handleOpenProject,
@@ -1645,6 +2103,7 @@ export function App() {
     recordingLoupeKey,
     saving,
     showToast,
+    splashVisible,
     toggleToolMode,
     toolMode,
     totalStrips,
@@ -1725,7 +2184,7 @@ export function App() {
           };
         }
         const id = `split-${Date.now()}-${Math.floor(Math.random() * 9999)}`;
-        const seed = Array.from(id).reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) >>> 0, 2027);
+        const seed = deterministicSeedFromString(id);
         const created: SplitMarker = {
           id,
           before_frame_id: frameId,
@@ -1859,12 +2318,12 @@ export function App() {
   const handleSelectFrame = useCallback(
     (frame: FrameItem, gateRect: { left: number; top: number; width: number; height: number }) => {
       setSelectedFrameId(frame.id);
-      setRibbonAnchor({ frameId: frame.id, rect: gateRect });
+      openRibbon(frame.id, gateRect);
       if (toolMode === "crop" && inspectorTab === "film") {
         setInspectorTab("crop");
       }
     },
-    [inspectorTab, toolMode],
+    [inspectorTab, openRibbon, toolMode],
   );
 
   const handleFrameToolClick = useCallback(
@@ -1877,7 +2336,7 @@ export function App() {
       gateRect: { left: number; top: number; width: number; height: number },
     ) => {
       setSelectedFrameId(frame.id);
-      setRibbonAnchor({ frameId: frame.id, rect: gateRect });
+      openRibbon(frame.id, gateRect);
       if (toolMode === "pick") {
         const nextKind: MarkerKind =
           frame.marker.kind === "pick" && frame.marker.color === activePenColor ? "none" : "pick";
@@ -1892,14 +2351,14 @@ export function App() {
         openNoteComposerForFrame(frame.id, relX, relY, clientX, clientY);
       }
     },
-    [activePenColor, handleSetFrameMarker, openNoteComposerForFrame, toolMode],
+    [activePenColor, handleSetFrameMarker, openNoteComposerForFrame, openRibbon, toolMode],
   );
 
   const handleSelectToolForCut = useCallback(
     (tool: Exclude<ToolMode, "select">) => {
       setToolMode(tool);
       const targetFrame =
-        project.frames.find((f) => f.id === (ribbonAnchor?.frameId ?? selectedFrameId)) ?? null;
+        project.frames.find((f) => f.id === (ribbonAnchor?.frameId ?? ribbonFrameId ?? selectedFrameId)) ?? null;
       if (!targetFrame) return;
       if (tool === "crop") {
         if (inspectorTab === "film") setInspectorTab("crop");
@@ -1929,6 +2388,7 @@ export function App() {
       openNoteComposerForFrame,
       project.frames,
       ribbonAnchor,
+      ribbonFrameId,
       selectedFrameId,
     ],
   );
@@ -1944,14 +2404,9 @@ export function App() {
   }, []);
 
   const handleFrameContextMenu = useCallback(
-    (
-      frame: FrameItem,
-      clientX: number,
-      clientY: number,
-      _gateRect: { left: number; top: number; width: number; height: number },
-    ) => {
+    (frame: FrameItem, clientX: number, clientY: number) => {
       setSelectedFrameId(frame.id);
-      setRibbonAnchor(null);
+      closeRibbon();
       setFrameContextMenu({ frameId: frame.id, x: clientX, y: clientY });
       if (isTauriRuntime()) {
         void listInstalledImageEditors()
@@ -1959,7 +2414,7 @@ export function App() {
           .catch(() => {});
       }
     },
-    [],
+    [closeRibbon],
   );
 
   const handleRevealFileInFinder = useCallback(
@@ -2050,14 +2505,21 @@ export function App() {
         split_markers: (p.split_markers ?? []).filter((m) => m.before_frame_id !== fid),
       }));
       if (selectedFrameId === fid) setSelectedFrameId(null);
-      if (ribbonAnchor?.frameId === fid) setRibbonAnchor(null);
+      if (ribbonFrameId === fid || ribbonAnchor?.frameId === fid) closeRibbon();
       if (frameContextMenu?.frameId === fid) setFrameContextMenu(null);
     },
-    [commitProject, frameContextMenu?.frameId, ribbonAnchor?.frameId, selectedFrameId],
+    [
+      closeRibbon,
+      commitProject,
+      frameContextMenu?.frameId,
+      ribbonAnchor?.frameId,
+      ribbonFrameId,
+      selectedFrameId,
+    ],
   );
 
   const handleSheetPlateClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    setRibbonAnchor(null);
+    closeRibbon();
     if (toolMode !== "note") {
       setSelectedNoteId(null);
       return;
@@ -2086,7 +2548,7 @@ export function App() {
       return;
     }
     const id = `note-${Date.now()}-${Math.floor(Math.random() * 9999)}`;
-    const seed = Array.from(id).reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) >>> 0, 1337);
+    const seed = deterministicSeedFromString(id);
     const note: MarkerNote = {
       id,
       text,
@@ -2109,6 +2571,7 @@ export function App() {
 
   const handleStartDragNote = useCallback(
     (e: React.PointerEvent, note: MarkerNote, containerEl: HTMLElement) => {
+      activeNoteDragCleanupRef.current?.();
       const rect = containerEl.getBoundingClientRect();
       const startX = e.clientX;
       const startY = e.clientY;
@@ -2123,12 +2586,20 @@ export function App() {
           notes: prev.notes.map((n) => (n.id === note.id ? { ...n, x: nx, y: ny } : n)),
         }));
       };
-      const onUp = () => {
+      const cleanup = () => {
         window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointerup", cleanup);
+        window.removeEventListener("pointercancel", cleanup);
+        window.removeEventListener("blur", cleanup);
+        if (activeNoteDragCleanupRef.current === cleanup) {
+          activeNoteDragCleanupRef.current = null;
+        }
       };
+      activeNoteDragCleanupRef.current = cleanup;
       window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointerup", cleanup);
+      window.addEventListener("pointercancel", cleanup);
+      window.addEventListener("blur", cleanup);
     },
     [commitProject],
   );
@@ -2192,8 +2663,6 @@ export function App() {
     [contextMenuFrame, project.split_markers],
   );
 
-  const computedCutMarkings = useMemo(() => computeCutMarkings(project), [project]);
-  const hasSplitMarkings = computedCutMarkings.length > 0;
   const ribbonManualSplitMarker = useMemo(
     () =>
       ribbonFrame
@@ -2236,8 +2705,9 @@ export function App() {
           setAppMode(mode);
           if (mode === "catalog") {
             setLoupeActive(false);
-            setRibbonAnchor(null);
+            closeRibbon();
             setFrameContextMenu(null);
+            setIsDraggingFiles(false);
             void refreshCatalogMeta();
           }
         }}
@@ -2258,7 +2728,7 @@ export function App() {
           }))
         }
         onNewProject={requestNewProject}
-        onOpenProject={() => void handleOpenProject()}
+        onOpenProject={handleOpenProject}
         onSaveProject={() => void handleSaveProject()}
         onSaveAsProject={() => void handleSaveAsProject()}
         onImportImages={() => void handleImportDialog()}
@@ -2273,7 +2743,7 @@ export function App() {
             catalogInfo={catalogInfo}
             facets={catalogFacets}
             refreshTick={catalogRefreshTick}
-            onOpenSheet={(entry) => void handleOpenCatalogSheet(entry)}
+            onOpenSheet={handleOpenCatalogSheet}
             onNewRoll={requestNewProject}
             onCatalogMutated={refreshCatalogMeta}
             onRequestCreateCatalog={handleRequestCreateCatalog}
@@ -2291,7 +2761,7 @@ export function App() {
           className={`lightbox-stage ${toolMode === "note" ? "tool-note" : ""}`}
           onClick={(e) => {
             if (e.target === e.currentTarget) {
-              setRibbonAnchor(null);
+              closeRibbon();
               setSelectedNoteId(null);
             }
           }}
@@ -2517,6 +2987,8 @@ export function App() {
                   value={pendingNote.text}
                   onChange={(e) => setPendingNote({ ...pendingNote, text: e.target.value })}
                   onKeyDown={(e) => {
+                    e.stopPropagation();
+                    if (isImeComposing(e)) return;
                     if (e.key === "Enter") handleCommitPendingNote();
                     if (e.key === "Escape") setPendingNote(null);
                   }}
@@ -2722,7 +3194,7 @@ export function App() {
             }));
             if (selectedNoteId === noteId) setSelectedNoteId(null);
           }}
-          onClose={() => setRibbonAnchor(null)}
+          onClose={closeRibbon}
         />
       )}
 
@@ -2756,6 +3228,7 @@ export function App() {
           frames={project.frames}
           hoveredFrameId={loupeHoveredFrameId}
           cursorRef={loupeCursorRef}
+          layoutKey={loupeLayoutKey}
         />
       )}
 
@@ -2768,6 +3241,8 @@ export function App() {
         >
           <div
             className="modal-box confirm-modal-box"
+            role="dialog"
+            aria-modal="true"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="section-label">

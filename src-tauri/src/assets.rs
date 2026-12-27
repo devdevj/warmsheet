@@ -1,17 +1,50 @@
 use crate::model::{FrameCrop, FrameItem, FrameMarker, WsheetProject};
 use base64::Engine;
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, Limits, RgbImage};
+use image::{DynamicImage, GenericImageView, ImageReader, Limits, RgbImage};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
 pub const PREVIEW_CACHE_MAX_EDGE: u32 = 1400;
 pub const LIVE_INGEST_MAX_EDGE: u32 = 2000;
+pub const LARGE_IMAGE_BYTES_THRESHOLD: u64 = 80 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportProgressEvent {
+    pub completed: usize,
+    pub total: usize,
+    pub filename: String,
+    pub frame: Option<FrameItem>,
+    pub error: Option<String>,
+}
+
+/// Strips Windows extended-length verbatim path prefixes returned by `fs::canonicalize`:
+/// - `\\?\UNC\server\share\...` -> `\\server\share\...`
+/// - `\\?\C:\...` -> `C:\...`
+pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw
+        .get(..8)
+        .map(|p| p.eq_ignore_ascii_case(r"\\?\UNC\"))
+        .unwrap_or(false)
+    {
+        return PathBuf::from(format!(r"\\{}", &raw[8..]));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
 
 /// Resolves the `<project>_assets/` directory for a given `.wsheet` path or fallback workspace dir.
 pub fn assets_dir_for_project(project_path: Option<&Path>, fallback_base_dir: &Path) -> PathBuf {
@@ -186,10 +219,91 @@ pub fn expand_import_paths(paths: &[String]) -> Vec<PathBuf> {
     out
 }
 
+#[cfg(not(windows))]
+fn parse_windows_style_segments(raw: &str) -> Option<(String, Vec<&str>)> {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.len() > 2 && bytes[2] != b'\\' && bytes[2] != b'/' {
+            return None;
+        }
+        let root = raw[..2].to_ascii_lowercase();
+        let rest = if raw.len() > 2 { &raw[2..] } else { "" };
+        let mut segs: Vec<&str> = Vec::new();
+        for part in rest.split(['\\', '/']) {
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            if part == ".." {
+                segs.pop();
+            } else {
+                segs.push(part);
+            }
+        }
+        return Some((root, segs));
+    }
+    if let Some(after_slashes) = raw.strip_prefix(r"\\") {
+        if after_slashes.starts_with('?') || after_slashes.starts_with('.') {
+            return None;
+        }
+        let mut iter = after_slashes.split(['\\', '/']).filter(|s| !s.is_empty());
+        let server = iter.next()?.to_ascii_lowercase();
+        let share = iter.next()?.to_ascii_lowercase();
+        let root = format!(r"\\{server}\{share}");
+        let mut segs: Vec<&str> = Vec::new();
+        for part in iter {
+            if part == "." {
+                continue;
+            }
+            if part == ".." {
+                segs.pop();
+            } else {
+                segs.push(part);
+            }
+        }
+        return Some((root, segs));
+    }
+    None
+}
+
 /// Computes a portable relative path from `base_dir` to `target` without requiring symlinks.
 pub fn compute_relative_path(base_dir: &Path, target: &Path) -> Option<String> {
-    let base_comps: Vec<Component> = base_dir.components().collect();
-    let target_comps: Vec<Component> = target.components().collect();
+    let base_clean = strip_windows_verbatim_prefix(base_dir.to_path_buf());
+    let target_clean = strip_windows_verbatim_prefix(target.to_path_buf());
+
+    #[cfg(not(windows))]
+    {
+        let base_str = base_clean.to_string_lossy();
+        let target_str = target_clean.to_string_lossy();
+        let base_win = parse_windows_style_segments(&base_str);
+        let target_win = parse_windows_style_segments(&target_str);
+        match (base_win, target_win) {
+            (Some((b_root, b_segs)), Some((t_root, t_segs))) => {
+                if b_root != t_root {
+                    return None;
+                }
+                let mut common = 0;
+                while common < b_segs.len()
+                    && common < t_segs.len()
+                    && b_segs[common].eq_ignore_ascii_case(t_segs[common])
+                {
+                    common += 1;
+                }
+                let mut parts: Vec<&str> = Vec::new();
+                for _ in common..b_segs.len() {
+                    parts.push("..");
+                }
+                for seg in &t_segs[common..] {
+                    parts.push(seg);
+                }
+                return Some(parts.join("/"));
+            }
+            (Some(_), None) | (None, Some(_)) => return None,
+            (None, None) => {}
+        }
+    }
+
+    let base_comps: Vec<Component> = base_clean.components().collect();
+    let target_comps: Vec<Component> = target_clean.components().collect();
 
     if base_comps.is_empty() || target_comps.is_empty() {
         return None;
@@ -224,7 +338,9 @@ pub fn import_disk_frame(
     fallback_base_dir: &Path,
     frame_index: usize,
 ) -> Result<FrameItem, String> {
-    let canonical_source = fs::canonicalize(source_path).unwrap_or_else(|_| source_path.to_path_buf());
+    let canonical_source = fs::canonicalize(source_path)
+        .map(strip_windows_verbatim_prefix)
+        .unwrap_or_else(|_| strip_windows_verbatim_prefix(source_path.to_path_buf()));
     let (rgb, width, height) = decode_image_to_rgb8(&canonical_source)?;
     let preview = resize_max_edge(&rgb, PREVIEW_CACHE_MAX_EDGE);
 
@@ -269,6 +385,110 @@ pub fn import_disk_frame(
         camera: None,
         lens: None,
     })
+}
+
+/// Batch-imports disk image files with progress callbacks, decoding regular (<80MB) images in parallel
+/// and large (>=80MB) scans sequentially to prevent excessive peak RAM usage.
+pub fn import_disk_batch_with_progress<F>(
+    expanded: &[PathBuf],
+    project_path: Option<&Path>,
+    cache_root: &Path,
+    start_idx: usize,
+    on_progress: F,
+) -> Result<Vec<FrameItem>, String>
+where
+    F: Fn(ImportProgressEvent) + Sync,
+{
+    if expanded.is_empty() {
+        return Err("임포트할 지원 이미지 파일이 없습니다.".to_string());
+    }
+
+    // Pre-create previews directory once before spawning parallel Rayon workers
+    let assets_dir = assets_dir_for_project(project_path, cache_root);
+    let _ = fs::create_dir_all(assets_dir.join("previews"));
+
+    let total = expanded.len();
+    let mut regular: Vec<(usize, &PathBuf)> = Vec::new();
+    let mut large: Vec<(usize, &PathBuf)> = Vec::new();
+    for (offset, path) in expanded.iter().enumerate() {
+        let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if size >= LARGE_IMAGE_BYTES_THRESHOLD {
+            large.push((offset, path));
+        } else {
+            regular.push((offset, path));
+        }
+    }
+
+    let completed_counter = AtomicUsize::new(0);
+    let process_one =
+        |(offset, path): &(usize, &PathBuf)| -> Result<(usize, FrameItem), (usize, String, String)> {
+            let filename = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("scan")
+                .to_string();
+            let res = import_disk_frame(path, project_path, cache_root, start_idx + *offset);
+            let completed = completed_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            match res {
+                Ok(frame) => {
+                    on_progress(ImportProgressEvent {
+                        completed,
+                        total,
+                        filename,
+                        frame: Some(frame.clone()),
+                        error: None,
+                    });
+                    Ok((*offset, frame))
+                }
+                Err(err_msg) => {
+                    eprintln!(
+                        "[WarmSheet] Import failed for '{}': {}",
+                        path.display(),
+                        err_msg
+                    );
+                    on_progress(ImportProgressEvent {
+                        completed,
+                        total,
+                        filename: filename.clone(),
+                        frame: None,
+                        error: Some(err_msg.clone()),
+                    });
+                    Err((*offset, filename, err_msg))
+                }
+            }
+        };
+
+    let regular_outcomes: Vec<_> = regular.par_iter().map(&process_one).collect();
+    let large_outcomes: Vec<_> = large.iter().map(&process_one).collect();
+
+    let mut indexed_results: Vec<(usize, FrameItem)> = Vec::with_capacity(total);
+    let mut failures: Vec<(usize, String, String)> = Vec::new();
+    for outcome in regular_outcomes.into_iter().chain(large_outcomes.into_iter()) {
+        match outcome {
+            Ok(item) => indexed_results.push(item),
+            Err(fail) => failures.push(fail),
+        }
+    }
+
+    // Restore exact original input order across both buckets
+    indexed_results.sort_by_key(|(offset, _)| *offset);
+    let imported: Vec<FrameItem> = indexed_results.into_iter().map(|(_, f)| f).collect();
+
+    if imported.is_empty() {
+        failures.sort_by_key(|(offset, _, _)| *offset);
+        if let Some((_, first_name, first_err)) = failures.first() {
+            return Err(format!(
+                "이미지 임포트에 실패했습니다 ({}/{} 실패). 첫 번째 오류 [{}]: {}",
+                failures.len(),
+                total,
+                first_name,
+                first_err
+            ));
+        }
+        return Err("이미지 임포트에 실패했습니다.".to_string());
+    }
+
+    Ok(imported)
 }
 
 /// Decodes a live-ingested file with up to 5 attempts (200ms apart) to avoid read/write race
@@ -342,7 +562,7 @@ pub fn ingest_live_frame(
     frame_index: usize,
 ) -> Result<FrameItem, String> {
     let (rgb, width, height, inferred_name, orig_abs) = if let Some(fp) = file_path {
-        let p = PathBuf::from(fp);
+        let p = strip_windows_verbatim_prefix(PathBuf::from(fp));
         let (rgb, w, h) = decode_live_file_with_retry(&p)?;
         let name = filename
             .map(|s| s.to_string())
@@ -549,7 +769,9 @@ pub fn relink_single_frame(
     new_source_path: &Path,
     fallback_base_dir: &Path,
 ) -> Result<bool, String> {
-    let canonical = fs::canonicalize(new_source_path).unwrap_or_else(|_| new_source_path.to_path_buf());
+    let canonical = fs::canonicalize(new_source_path)
+        .map(strip_windows_verbatim_prefix)
+        .unwrap_or_else(|_| strip_windows_verbatim_prefix(new_source_path.to_path_buf()));
     if !canonical.is_file() {
         return Err(format!("Target file does not exist: {}", canonical.display()));
     }
@@ -673,8 +895,21 @@ pub fn is_supported_image_extension(path: &Path) -> bool {
     }
 }
 
+fn is_unsaved_session_asset_path(path: &Path) -> bool {
+    path.components()
+        .any(|c| c.as_os_str() == "unsaved_session_assets")
+}
+
+/// Removes temporary preview/live assets accumulated under `<app_cache_dir>/unsaved_session_assets`.
+pub fn cleanup_unsaved_session_assets(app_cache_dir: &Path) {
+    let unsaved_dir = assets_dir_for_project(None, app_cache_dir);
+    if unsaved_dir.exists() {
+        let _ = fs::remove_dir_all(&unsaved_dir);
+    }
+}
+
 /// Copies cached assets into `<new_project>_assets/` when saving a project to a new `.wsheet` path,
-/// and updates relative source paths accordingly.
+/// cleans up migrated `unsaved_session_assets` temp files, and updates relative source paths accordingly.
 pub fn relocate_assets_for_project_save(
     project: &mut WsheetProject,
     new_project_path: &Path,
@@ -697,13 +932,24 @@ pub fn relocate_assets_for_project_save(
             if prev_path.is_file() {
                 let subdir = if frame.is_live_ingested { "live" } else { "previews" };
                 let dest = target_assets_dir.join(subdir).join(format!("{}.jpg", frame.id));
-                if dest != prev_path {
-                    let _ = fs::copy(prev_path, &dest);
-                }
-                let dest_str = dest.to_string_lossy().to_string();
-                frame.cached_preview_path = Some(dest_str.clone());
-                if frame.is_live_ingested {
-                    frame.cached_source_path = Some(dest_str);
+                let copied_ok = if dest != prev_path {
+                    if fs::copy(prev_path, &dest).is_ok() {
+                        if is_unsaved_session_asset_path(prev_path) {
+                            let _ = fs::remove_file(prev_path);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                };
+                if copied_ok {
+                    let dest_str = dest.to_string_lossy().to_string();
+                    frame.cached_preview_path = Some(dest_str.clone());
+                    if frame.is_live_ingested {
+                        frame.cached_source_path = Some(dest_str);
+                    }
                 }
             }
         }
@@ -712,20 +958,10 @@ pub fn relocate_assets_for_project_save(
     Ok(())
 }
 
-/// Encodes a cached preview as a data URL fallback (optional utility).
-pub fn read_image_as_jpeg_bytes(path: &Path) -> Result<Vec<u8>, String> {
-    let (rgb, _, _) = decode_image_to_rgb8(path)?;
-    let mut cursor = Cursor::new(Vec::new());
-    DynamicImage::ImageRgb8(rgb)
-        .write_to(&mut cursor, ImageFormat::Jpeg)
-        .map_err(|e| format!("Failed converting image to JPEG: {e}"))?;
-    Ok(cursor.into_inner())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{ImageBuffer, Rgb};
+    use image::{ImageBuffer, ImageFormat, Rgb};
 
     fn create_sample_image(path: &Path, w: u32, h: u32, r: u8, g: u8, b: u8) {
         let img: RgbImage = ImageBuffer::from_fn(w, h, |x, y| {
@@ -1009,5 +1245,79 @@ mod tests {
         assert_eq!(frame.original_filename, "delayed_scan_01.jpg");
         assert!(frame.is_live_ingested);
         assert!(Path::new(frame.cached_source_path.as_deref().unwrap()).is_file());
+    }
+
+    #[test]
+    fn strip_windows_verbatim_and_compute_relative_path_handle_verbatim_prefixes() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\a\b")),
+            PathBuf::from(r"C:\a\b")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\roll\01.tif")),
+            PathBuf::from(r"\\server\share\roll\01.tif")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from("한글경로/테스트.jpg")),
+            PathBuf::from("한글경로/테스트.jpg")
+        );
+
+        assert_eq!(
+            compute_relative_path(Path::new(r"\\?\C:\a\b"), Path::new(r"C:\a\c")),
+            Some("../c".to_string())
+        );
+        assert_eq!(
+            compute_relative_path(Path::new(r"C:\a\b"), Path::new(r"\\?\C:\a\c")),
+            Some("../c".to_string())
+        );
+        assert_eq!(
+            compute_relative_path(
+                Path::new(r"\\?\UNC\server\share\a\b"),
+                Path::new(r"\\server\share\a\c")
+            ),
+            Some("../c".to_string())
+        );
+        assert_eq!(
+            compute_relative_path(Path::new(r"\\?\C:\a\b"), Path::new(r"D:\a\c")),
+            None
+        );
+    }
+
+    #[test]
+    fn relocate_cleans_unsaved_temp_files_and_cleanup_helper_removes_session_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let save_dir = tmp.path().join("saved");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&save_dir).unwrap();
+
+        let src = tmp.path().join("cut_01.png");
+        create_sample_image(&src, 640, 480, 140, 100, 80);
+
+        let f1 = import_disk_frame(&src, None, &cache_dir, 0).unwrap();
+        let temp_preview = PathBuf::from(f1.cached_preview_path.clone().unwrap());
+        assert!(temp_preview.is_file());
+        assert!(is_unsaved_session_asset_path(&temp_preview));
+
+        let mut project = WsheetProject::default();
+        project.frames.push(f1);
+
+        let dest_wsheet = save_dir.join("roll_saved.wsheet");
+        relocate_assets_for_project_save(&mut project, &dest_wsheet).unwrap();
+
+        let relocated_preview =
+            PathBuf::from(project.frames[0].cached_preview_path.as_deref().unwrap());
+        assert!(relocated_preview.is_file());
+        assert!(
+            !temp_preview.exists(),
+            "Migrated unsaved_session_assets temp file should be removed after copy"
+        );
+
+        // Populate another unsaved asset and verify cleanup_unsaved_session_assets removes the dir
+        let f2 = import_disk_frame(&src, None, &cache_dir, 0).unwrap();
+        let temp_preview_2 = PathBuf::from(f2.cached_preview_path.unwrap());
+        assert!(temp_preview_2.is_file());
+        cleanup_unsaved_session_assets(&cache_dir);
+        assert!(!assets_dir_for_project(None, &cache_dir).exists());
     }
 }

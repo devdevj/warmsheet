@@ -9,7 +9,14 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { isTauriRuntime, pickFolderDialog } from "../api";
-import type { CatalogInfo, ReceiverStatus, StartupCatalogStatus } from "../types";
+import {
+  formatCatalogPackagePreview,
+  isImeComposing,
+  validateCatalogName,
+  type CatalogInfo,
+  type ReceiverStatus,
+  type StartupCatalogStatus,
+} from "../types";
 
 export type SplashPhase = "booting" | "ready" | "first_run" | "missing" | "about";
 
@@ -41,32 +48,6 @@ function stripWcatSuffix(name: string): string {
     return trimmed.slice(0, -5);
   }
   return trimmed;
-}
-
-function validateCatalogName(rawName: string): string | null {
-  if (/[/\\:]/.test(rawName)) {
-    return "카탈로그 이름에 /, \\, : 문자는 사용할 수 없습니다.";
-  }
-  const trimmed = rawName.trim();
-  if (!trimmed) return null;
-  if (trimmed === "." || trimmed === ".." || trimmed.toLowerCase() === ".wcat") {
-    return "유효한 카탈로그 이름을 입력하세요.";
-  }
-  return null;
-}
-
-function formatCatalogPackagePreview(location: string, rawName: string): string {
-  const trimmedName = rawName.trim();
-  const baseName = trimmedName || DEFAULT_CATALOG_DISPLAY_NAME;
-  const pkgName = baseName.toLowerCase().endsWith(".wcat")
-    ? baseName
-    : `${baseName}.wcat`;
-  const cleanDir = location.trim();
-  if (!cleanDir) return pkgName;
-  const withoutTrailing =
-    cleanDir.length > 1 ? cleanDir.replace(/[/\\]+$/, "") : cleanDir;
-  if (withoutTrailing === "/") return `/${pkgName}`;
-  return `${withoutTrailing}/${pkgName}`;
 }
 
 export const SplashScreen: React.FC<SplashScreenProps> = ({
@@ -124,7 +105,12 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({
 
   const customNameError = useMemo(() => validateCatalogName(customName), [customName]);
   const customPreviewPath = useMemo(
-    () => formatCatalogPackagePreview(customLocation, customName),
+    () =>
+      formatCatalogPackagePreview(
+        customLocation,
+        customName,
+        DEFAULT_CATALOG_DISPLAY_NAME,
+      ),
     [customLocation, customName],
   );
   const canSubmitCustom =
@@ -233,6 +219,22 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({
             setHasUserEditedForm(true);
             setCustomName(e.target.value);
           }}
+          onKeyDown={(e) => {
+            if (isImeComposing(e)) {
+              if (e.key === "Enter" || e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+              }
+              return;
+            }
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!busy) {
+                setShowCustomForm(false);
+              }
+            }
+          }}
         />
         {customNameError && (
           <div className="splash-custom-error">{customNameError}</div>
@@ -329,7 +331,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({
                 WARM<span className="accent">SHEET</span>
               </div>
               <div className="splash-sub">
-                35MM &amp; 120 CONTACT SHEET STUDIO · v0.2.0
+                35MM &amp; 120 CONTACT SHEET STUDIO · v0.2.1
               </div>
             </div>
 
@@ -516,7 +518,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({
                   <div className="splash-about-row">
                     <span className="splash-about-key">VERSION</span>
                     <span className="splash-about-val">
-                      <span>v0.2.0</span>
+                      <span>v0.2.1</span>
                       <span className="splash-about-sub">Tauri v2 · Rust + WebGL</span>
                     </span>
                   </div>

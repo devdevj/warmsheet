@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -125,8 +126,9 @@ impl<'a> PresetSeed<'a> {
     }
 }
 
-/// Returns all 43 built-in analog film stock rebate presets.
-pub fn builtin_presets() -> Vec<FilmStockPreset> {
+static BUILTIN_PRESETS: OnceLock<Vec<FilmStockPreset>> = OnceLock::new();
+
+fn init_builtin_presets() -> Vec<FilmStockPreset> {
     let seeds = vec![
         // ============================================================
         // COLOR NEGATIVE (26)
@@ -1131,12 +1133,23 @@ pub fn builtin_presets() -> Vec<FilmStockPreset> {
     seeds.into_iter().map(PresetSeed::into_preset).collect()
 }
 
+/// Returns all 43 built-in analog film stock rebate presets.
+pub fn builtin_presets() -> Vec<FilmStockPreset> {
+    BUILTIN_PRESETS.get_or_init(init_builtin_presets).clone()
+}
+
 pub fn find_preset(presets: &[FilmStockPreset], id: &str) -> FilmStockPreset {
     presets
         .iter()
         .find(|p| p.id == id)
         .cloned()
-        .unwrap_or_else(|| builtin_presets().remove(0))
+        .unwrap_or_else(|| {
+            BUILTIN_PRESETS
+                .get_or_init(init_builtin_presets)
+                .first()
+                .expect("built-in presets must not be empty")
+                .clone()
+        })
 }
 
 pub fn custom_presets_path(app_config_dir: &Path) -> PathBuf {

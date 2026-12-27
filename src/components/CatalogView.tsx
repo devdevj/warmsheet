@@ -32,12 +32,16 @@ import {
   rescanCatalogLibrary,
   toAssetUrl,
 } from "../api";
-import type {
-  CatalogFacets,
-  CatalogFilter,
-  CatalogInfo,
-  CatalogSheetEntry,
-  FilmStockPreset,
+import {
+  formatCatalogPackagePreview,
+  formatLocalIsoDate,
+  isImeComposing,
+  validateCatalogName,
+  type CatalogFacets,
+  type CatalogFilter,
+  type CatalogInfo,
+  type CatalogSheetEntry,
+  type FilmStockPreset,
 } from "../types";
 
 type CatalogViewMode = "year" | "month" | "grid";
@@ -69,30 +73,12 @@ function getParentDir(fullPath: string): string {
   return normalized.slice(0, lastSep);
 }
 
-function formatCatalogPackagePreview(location: string, rawName: string): string {
-  const trimmedName = rawName.trim();
-  const baseName = trimmedName || "2026_Japan_Trip";
-  const pkgName = baseName.toLowerCase().endsWith(".wcat")
-    ? baseName
-    : `${baseName}.wcat`;
-  const cleanDir = location.trim();
-  if (!cleanDir) return pkgName;
-  const withoutTrailing =
-    cleanDir.length > 1 ? cleanDir.replace(/[/\\]+$/, "") : cleanDir;
-  if (withoutTrailing === "/") return `/${pkgName}`;
-  return `${withoutTrailing}/${pkgName}`;
-}
-
-function validateCatalogName(rawName: string): string | null {
-  if (/[/\\:]/.test(rawName)) {
-    return "카탈로그 이름에 /, \\, : 문자는 사용할 수 없습니다.";
-  }
-  const trimmed = rawName.trim();
-  if (!trimmed) return null;
-  if (trimmed === "." || trimmed === ".." || trimmed.toLowerCase() === ".wcat") {
-    return "유효한 카탈로그 이름을 입력하세요.";
-  }
-  return null;
+function getEntryStartDate(entry: CatalogSheetEntry): string {
+  const cleanDates = (entry.shot_dates ?? [])
+    .map((d) => d.trim())
+    .filter(Boolean)
+    .sort();
+  return cleanDates[0] || entry.primary_date?.trim() || "";
 }
 
 const MONTH_NAMES = [
@@ -351,13 +337,12 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   onRevealCatalog,
   onToast,
 }) => {
-  const now = useMemo(() => new Date(), []);
   const [viewMode, setViewMode] = useState<CatalogViewMode>("month");
   const [dateMode, setDateMode] = useState<DateDisplayMode>("all");
-  const [selectedYear, setSelectedYear] = useState<number>(() => now.getFullYear());
-  const [selectedMonth, setSelectedMonth] = useState<number>(() => now.getMonth() + 1);
+  const [selectedYear, setSelectedYear] = useState<number>(() => new Date().getFullYear());
+  const [selectedMonth, setSelectedMonth] = useState<number>(() => new Date().getMonth() + 1);
   const [selectedDate, setSelectedDate] = useState<string>(() =>
-    now.toISOString().slice(0, 10),
+    formatLocalIsoDate(),
   );
 
   // Compound Filters
@@ -391,7 +376,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
   const createNameError = useMemo(() => validateCatalogName(createName), [createName]);
   const createPreviewPath = useMemo(
-    () => formatCatalogPackagePreview(createLocation, createName),
+    () => formatCatalogPackagePreview(createLocation, createName, "2026_Japan_Trip"),
     [createLocation, createName],
   );
   const canSubmitCreate =
@@ -407,6 +392,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === "Escape") {
         e.stopPropagation();
         setSwitcherOpen(false);
@@ -423,6 +409,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   useEffect(() => {
     if (!showCreateModal) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === "Escape") {
         e.stopPropagation();
         setShowCreateModal(false);
@@ -482,14 +469,19 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     );
   }, []);
 
+  const syncSelectedDateForMonth = useCallback((year: number, monthNum: number) => {
+    const today = formatLocalIsoDate();
+    const targetPrefix = `${String(year).padStart(4, "0")}-${String(monthNum).padStart(2, "0")}-`;
+    setSelectedDate(today.startsWith(targetPrefix) ? today : `${targetPrefix}01`);
+  }, []);
+
   const handleSelectMonth = useCallback(
     (monthNum: number) => {
-      const mm = String(monthNum).padStart(2, "0");
       setSelectedMonth(monthNum);
-      setSelectedDate(`${selectedYear}-${mm}-01`);
+      syncSelectedDateForMonth(selectedYear, monthNum);
       setViewMode("month");
     },
-    [selectedYear],
+    [selectedYear, syncSelectedDateForMonth],
   );
 
   // Query SQLite catalog whenever view/date/filter/refresh changes
@@ -561,13 +553,33 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   const getDatesForEntry = useCallback(
     (entry: CatalogSheetEntry): string[] => {
       if (dateMode === "start") {
-        return entry.primary_date ? [entry.primary_date] : [];
+        const start = getEntryStartDate(entry);
+        return start ? [start] : [];
       }
-      if (entry.shot_dates.length > 0) return entry.shot_dates;
-      return entry.primary_date ? [entry.primary_date] : [];
+      const clean = (entry.shot_dates ?? []).map((d) => d.trim()).filter(Boolean);
+      if (clean.length > 0) return clean;
+      const primary = entry.primary_date?.trim() || "";
+      return primary ? [primary] : [];
     },
     [dateMode],
   );
+
+  const yearPrefix = `${String(selectedYear).padStart(4, "0")}-`;
+  const monthPrefix = `${yearPrefix}${String(selectedMonth).padStart(2, "0")}-`;
+
+  // Scoped entries for stats & counts so START DATE mode matches visible YEAR / MONTH calendar 100%
+  const scopedEntries = useMemo(() => {
+    if (viewMode === "grid" || dateMode !== "start") return entries;
+    const targetPrefix = viewMode === "month" ? monthPrefix : yearPrefix;
+    return entries.filter((entry) => getEntryStartDate(entry).startsWith(targetPrefix));
+  }, [dateMode, entries, monthPrefix, viewMode, yearPrefix]);
+
+  const scopedRhythmEntries = useMemo(() => {
+    if (viewMode === "grid") return entries;
+    const source = viewMode === "month" ? yearEntries : entries;
+    if (dateMode !== "start") return source;
+    return source.filter((entry) => getEntryStartDate(entry).startsWith(yearPrefix));
+  }, [dateMode, entries, viewMode, yearEntries, yearPrefix]);
 
   // YEAR VIEW grouping: month (1..12) -> unique sheets in that month
   const sheetsByMonth = useMemo(() => {
@@ -618,6 +630,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
     const cells: Array<{
       dateStr: string;
+      year: number;
+      month: number;
       dayNum: number;
       inCurrentMonth: boolean;
     }> = [];
@@ -626,26 +640,33 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       if (i < startWeekday) {
         const dayNum = prevMonthDays - startWeekday + i + 1;
         const d = new Date(selectedYear, selectedMonth - 2, dayNum);
-        const dateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-        cells.push({ dateStr, dayNum, inCurrentMonth: false });
+        const y = d.getFullYear();
+        const m = d.getMonth() + 1;
+        const dateStr = `${y}-${String(m).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+        cells.push({ dateStr, year: y, month: m, dayNum, inCurrentMonth: false });
       } else if (i < startWeekday + daysInMonth) {
         const dayNum = i - startWeekday + 1;
         const dateStr = `${selectedYear}-${String(selectedMonth).padStart(2, "0")}-${String(dayNum).padStart(2, "0")}`;
-        cells.push({ dateStr, dayNum, inCurrentMonth: true });
+        cells.push({
+          dateStr,
+          year: selectedYear,
+          month: selectedMonth,
+          dayNum,
+          inCurrentMonth: true,
+        });
       } else {
         const dayNum = i - (startWeekday + daysInMonth) + 1;
         const d = new Date(selectedYear, selectedMonth, dayNum);
-        const dateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-        cells.push({ dateStr, dayNum, inCurrentMonth: false });
+        const y = d.getFullYear();
+        const m = d.getMonth() + 1;
+        const dateStr = `${y}-${String(m).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+        cells.push({ dateStr, year: y, month: m, dayNum, inCurrentMonth: false });
       }
     }
     return cells;
   }, [selectedMonth, selectedYear]);
 
-  const todayStr = useMemo(() => {
-    const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  }, []);
+  const todayStr = formatLocalIsoDate();
 
   const selectedDayEntries = useMemo(
     () => sheetsByDay.get(selectedDate) ?? [],
@@ -655,27 +676,29 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   // Navigation handlers
   const handleStepPrev = () => {
     if (viewMode === "year") {
-      setSelectedYear((y) => y - 1);
+      const nextYear = selectedYear - 1;
+      setSelectedYear(nextYear);
+      syncSelectedDateForMonth(nextYear, selectedMonth);
     } else if (viewMode === "month") {
-      if (selectedMonth === 1) {
-        setSelectedYear((y) => y - 1);
-        setSelectedMonth(12);
-      } else {
-        setSelectedMonth((m) => m - 1);
-      }
+      const nextYear = selectedMonth === 1 ? selectedYear - 1 : selectedYear;
+      const nextMonth = selectedMonth === 1 ? 12 : selectedMonth - 1;
+      setSelectedYear(nextYear);
+      setSelectedMonth(nextMonth);
+      syncSelectedDateForMonth(nextYear, nextMonth);
     }
   };
 
   const handleStepNext = () => {
     if (viewMode === "year") {
-      setSelectedYear((y) => y + 1);
+      const nextYear = selectedYear + 1;
+      setSelectedYear(nextYear);
+      syncSelectedDateForMonth(nextYear, selectedMonth);
     } else if (viewMode === "month") {
-      if (selectedMonth === 12) {
-        setSelectedYear((y) => y + 1);
-        setSelectedMonth(1);
-      } else {
-        setSelectedMonth((m) => m + 1);
-      }
+      const nextYear = selectedMonth === 12 ? selectedYear + 1 : selectedYear;
+      const nextMonth = selectedMonth === 12 ? 1 : selectedMonth + 1;
+      setSelectedYear(nextYear);
+      setSelectedMonth(nextMonth);
+      syncSelectedDateForMonth(nextYear, nextMonth);
     }
   };
 
@@ -683,7 +706,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     const d = new Date();
     setSelectedYear(d.getFullYear());
     setSelectedMonth(d.getMonth() + 1);
-    setSelectedDate(todayStr);
+    setSelectedDate(formatLocalIsoDate(d));
   };
 
   // Library management actions
@@ -1249,7 +1272,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   <div>
                     <div className="catalog-stats-title">ARCHIVE STATS</div>
                     <div className="catalog-stats-scope">
-                      {entries.length} ROLL{entries.length === 1 ? "" : "S"}
+                      {scopedEntries.length} ROLL{scopedEntries.length === 1 ? "" : "S"}
                       {hasActiveFilters ? " · FILTERED" : ""}
                       {loading && (
                         <span
@@ -1266,8 +1289,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
                 <div className="catalog-stats-scroll">
                   <CatalogStatsPanel
-                    entries={entries}
-                    rhythmEntries={entries}
+                    view="year"
+                    entries={scopedEntries}
+                    rhythmEntries={scopedRhythmEntries}
                     presets={presets}
                     dateMode={dateMode}
                     rhythmYear={selectedYear}
@@ -1328,6 +1352,10 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                         key={cell.dateStr}
                         className={`calendar-day-cell ${cell.inCurrentMonth ? "" : "outside"} ${isSelected ? "selected" : ""} ${dayEntries.length > 0 ? "has-rolls" : ""}`}
                         onClick={() => {
+                          if (!cell.inCurrentMonth) {
+                            setSelectedYear(cell.year);
+                            setSelectedMonth(cell.month);
+                          }
                           setSelectedDate(cell.dateStr);
                           setMonthDrawerTab("day");
                         }}
@@ -1390,7 +1418,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                       </>
                     ) : (
                       <>
-                        {entries.length} ROLL{entries.length === 1 ? "" : "S"} IN MONTH
+                        {scopedEntries.length} ROLL{scopedEntries.length === 1 ? "" : "S"} IN MONTH
                       </>
                     )}
                     {loading && (
@@ -1421,8 +1449,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               <div className="day-drawer-scroll">
                 {monthDrawerTab === "stats" ? (
                   <CatalogStatsPanel
-                    entries={entries}
-                    rhythmEntries={yearEntries}
+                    view="month"
+                    entries={scopedEntries}
+                    rhythmEntries={scopedRhythmEntries}
                     presets={presets}
                     dateMode={dateMode}
                     rhythmYear={selectedYear}
@@ -1551,10 +1580,11 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
                 <div className="catalog-stats-scroll">
                   <CatalogStatsPanel
+                    view="grid"
                     entries={entries}
                     rhythmEntries={entries}
                     presets={presets}
-                    dateMode={dateMode}
+                    dateMode="all"
                     rhythmYear={null}
                     activeMonth={null}
                     activeStockFilter={stockFilter}
@@ -1611,6 +1641,20 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   autoFocus
                   value={createName}
                   onChange={(e) => setCreateName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (isImeComposing(e)) {
+                      if (e.key === "Enter" || e.key === "Escape") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                      }
+                      return;
+                    }
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setShowCreateModal(false);
+                    }
+                  }}
                   placeholder="2026_Japan_Trip"
                 />
                 {createNameError && (

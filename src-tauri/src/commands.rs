@@ -1,15 +1,18 @@
+pub use crate::assets::{import_disk_batch_with_progress, ImportProgressEvent};
 use crate::assets::{
-    assets_dir_for_project, expand_import_paths, import_disk_frame, refresh_source_links,
-    relink_folder_batch, relink_single_frame, relocate_assets_for_project_save, RelinkReport,
+    cleanup_unsaved_session_assets, compute_relative_path, expand_import_paths,
+    refresh_source_links, relink_folder_batch, relink_single_frame,
+    relocate_assets_for_project_save, strip_windows_verbatim_prefix, RelinkReport,
 };
 use crate::catalog::{
-    create_catalog_package_at, delete_sheet as catalog_delete_sheet, ensure_library_structure,
-    get_catalog_info_with_config, get_facets as catalog_get_facets, import_wsheet_file,
-    open_catalog_db, open_catalog_package_at, query_sheets as catalog_query_sheets,
-    remove_recent_library, rescan_library, resolve_managed_sheet_path,
-    resolve_startup_catalog_status, save_library_dir, thumb_path_for_sheet, upsert_sheet,
-    CatalogFacets, CatalogFilter, CatalogInfo, CatalogSheetEntry, RescanReport,
-    StartupCatalogStatus, DEFAULT_CATALOG_PACKAGE_NAME,
+    create_catalog_package_at, db_path, delete_sheet as catalog_delete_sheet,
+    ensure_library_structure, get_catalog_info_with_config, get_facets as catalog_get_facets,
+    has_managed_sheet_entry, import_wsheet_file, is_path_inside_sheets_dir, open_catalog_db,
+    open_catalog_package_at, query_sheets as catalog_query_sheets, remove_recent_library,
+    rescan_library, resolve_managed_sheet_path, resolve_startup_catalog_status,
+    strip_trailing_separators_str, thumb_path_for_sheet, upsert_sheet, CatalogFacets,
+    CatalogFilter, CatalogInfo, CatalogSheetEntry, RescanReport, StartupCatalogStatus,
+    DEFAULT_CATALOG_PACKAGE_NAME,
 };
 use crate::exporter::{
     detect_roll_burn_bleed as detect_roll_burn_bleed_impl, export_contact_sheet_with_progress,
@@ -19,17 +22,14 @@ use crate::model::{FrameItem, WarmscanManifest, WsheetProject};
 use crate::presets::{all_presets, find_preset, load_custom_presets, save_custom_presets, FilmStockPreset};
 use crate::server::WARMSCAN_BIND_ADDR;
 use crate::AppState;
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
-const LARGE_IMAGE_BYTES_THRESHOLD: u64 = 80 * 1024 * 1024;
 pub const CUSTOM_EDITORS_FILENAME: &str = "custom_editors.json";
 pub const MAX_CUSTOM_EDITORS: usize = 6;
 const MISSING_SOURCE_FILE_ERROR: &str =
@@ -41,15 +41,6 @@ pub struct ExternalEditorApp {
     pub path: String,
     #[serde(default)]
     pub is_custom: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ImportProgressEvent {
-    pub completed: usize,
-    pub total: usize,
-    pub filename: String,
-    pub frame: Option<FrameItem>,
-    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -102,132 +93,90 @@ pub fn get_project(state: State<'_, Arc<AppState>>) -> Result<WsheetProject, Str
     Ok(proj.clone())
 }
 
+fn apply_project_update_locked(
+    current: &mut WsheetProject,
+    unacked_live_frame_ids: &mut Vec<String>,
+    mut incoming: WsheetProject,
+) -> WsheetProject {
+    let incoming_ids: HashSet<String> = incoming.frames.iter().map(|f| f.id.clone()).collect();
+
+    // Remove live frame IDs acknowledged by the frontend snapshot
+    unacked_live_frame_ids.retain(|id| !incoming_ids.contains(id));
+
+    // Preserve unacknowledged live frames that arrived after the frontend took its snapshot
+    if !unacked_live_frame_ids.is_empty() {
+        let unacked_set: HashSet<&str> =
+            unacked_live_frame_ids.iter().map(String::as_str).collect();
+        let mut preserved_ids: HashSet<String> = HashSet::new();
+        for existing_frame in &current.frames {
+            if unacked_set.contains(existing_frame.id.as_str())
+                && !incoming_ids.contains(&existing_frame.id)
+            {
+                preserved_ids.insert(existing_frame.id.clone());
+                incoming.frames.push(existing_frame.clone());
+            }
+        }
+        unacked_live_frame_ids.retain(|id| preserved_ids.contains(id));
+    }
+
+    incoming.recompute_stats();
+    *current = incoming.clone();
+    incoming
+}
+
 #[tauri::command]
 pub fn update_project(
     state: State<'_, Arc<AppState>>,
-    mut project: WsheetProject,
+    project: WsheetProject,
 ) -> Result<WsheetProject, String> {
-    project.recompute_stats();
     let mut guard = state
         .project
         .lock()
         .map_err(|_| "Project lock poisoned".to_string())?;
-    *guard = project.clone();
-    Ok(project)
+    let mut unacked = state
+        .unacked_live_frame_ids
+        .lock()
+        .map_err(|_| "Unacked live frame lock poisoned".to_string())?;
+    Ok(apply_project_update_locked(&mut guard, &mut unacked, project))
 }
 
 #[tauri::command]
 pub fn new_project(state: State<'_, Arc<AppState>>) -> Result<WsheetProject, String> {
     let fresh = WsheetProject::default();
-    let mut guard = state
-        .project
-        .lock()
-        .map_err(|_| "Project lock poisoned".to_string())?;
-    *guard = fresh.clone();
+    {
+        let mut guard = state
+            .project
+            .lock()
+            .map_err(|_| "Project lock poisoned".to_string())?;
+        if let Ok(mut unacked) = state.unacked_live_frame_ids.lock() {
+            unacked.clear();
+        }
+        *guard = fresh.clone();
+    }
+    cleanup_unsaved_session_assets(&state.cache_root_dir);
     Ok(fresh)
 }
 
-pub fn import_disk_batch_with_progress<F>(
-    expanded: &[PathBuf],
-    project_path: Option<&Path>,
-    cache_root: &Path,
-    start_idx: usize,
-    on_progress: F,
-) -> Result<Vec<FrameItem>, String>
-where
-    F: Fn(ImportProgressEvent) + Sync,
-{
-    if expanded.is_empty() {
-        return Err("임포트할 지원 이미지 파일이 없습니다.".to_string());
-    }
-
-    // Pre-create previews directory once before spawning parallel Rayon workers
-    let assets_dir = assets_dir_for_project(project_path, cache_root);
-    let _ = fs::create_dir_all(assets_dir.join("previews"));
-
-    let total = expanded.len();
-    let mut regular: Vec<(usize, &PathBuf)> = Vec::new();
-    let mut large: Vec<(usize, &PathBuf)> = Vec::new();
-    for (offset, path) in expanded.iter().enumerate() {
-        let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        if size >= LARGE_IMAGE_BYTES_THRESHOLD {
-            large.push((offset, path));
-        } else {
-            regular.push((offset, path));
-        }
-    }
-
-    let completed_counter = AtomicUsize::new(0);
-    let process_one =
-        |(offset, path): &(usize, &PathBuf)| -> Result<(usize, FrameItem), (usize, String, String)> {
-            let filename = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("scan")
-                .to_string();
-            let res = import_disk_frame(path, project_path, cache_root, start_idx + *offset);
-            let completed = completed_counter.fetch_add(1, Ordering::Relaxed) + 1;
-            match res {
-                Ok(frame) => {
-                    on_progress(ImportProgressEvent {
-                        completed,
-                        total,
-                        filename,
-                        frame: Some(frame.clone()),
-                        error: None,
-                    });
-                    Ok((*offset, frame))
-                }
-                Err(err_msg) => {
-                    eprintln!(
-                        "[WarmSheet] Import failed for '{}': {}",
-                        path.display(),
-                        err_msg
-                    );
-                    on_progress(ImportProgressEvent {
-                        completed,
-                        total,
-                        filename: filename.clone(),
-                        frame: None,
-                        error: Some(err_msg.clone()),
-                    });
-                    Err((*offset, filename, err_msg))
-                }
+fn merge_imported_frames(proj: &mut WsheetProject, imported: Vec<FrameItem>) {
+    for item in imported {
+        if let Some(existing) = proj.frames.iter_mut().find(|f| f.id == item.id) {
+            existing.original_filename = item.original_filename;
+            existing.source_rel_path = item.source_rel_path;
+            existing.source_abs_path = item.source_abs_path;
+            existing.cached_preview_path = item.cached_preview_path;
+            existing.cached_source_path = item.cached_source_path;
+            existing.source_missing = item.source_missing;
+            existing.is_live_ingested = item.is_live_ingested;
+            existing.width = item.width;
+            existing.height = item.height;
+            if existing.frame_number.trim().is_empty() {
+                existing.frame_number = item.frame_number;
             }
-        };
-
-    // Regular (<80MB) files decode in parallel; large (>=80MB) files decode sequentially to avoid RAM spikes.
-    let regular_outcomes: Vec<_> = regular.par_iter().map(&process_one).collect();
-    let large_outcomes: Vec<_> = large.iter().map(&process_one).collect();
-
-    let mut indexed_results: Vec<(usize, FrameItem)> = Vec::with_capacity(total);
-    let mut failures: Vec<(usize, String, String)> = Vec::new();
-    for outcome in regular_outcomes.into_iter().chain(large_outcomes.into_iter()) {
-        match outcome {
-            Ok(item) => indexed_results.push(item),
-            Err(fail) => failures.push(fail),
+        } else {
+            proj.frames.push(item);
         }
     }
-
-    // Restore exact original input order across both buckets
-    indexed_results.sort_by_key(|(offset, _)| *offset);
-    let imported: Vec<FrameItem> = indexed_results.into_iter().map(|(_, f)| f).collect();
-
-    if imported.is_empty() {
-        failures.sort_by_key(|(offset, _, _)| *offset);
-        if let Some((_, first_name, first_err)) = failures.first() {
-            return Err(format!(
-                "이미지 임포트에 실패했습니다 ({}/{} 실패). 첫 번째 오류 [{}]: {}",
-                failures.len(),
-                total,
-                first_name,
-                first_err
-            ));
-        }
-        return Err("이미지 임포트에 실패했습니다.".to_string());
-    }
-
-    Ok(imported)
+    proj.recompute_stats();
 }
 
 #[tauri::command]
@@ -264,8 +213,7 @@ pub async fn import_images(
         .project
         .lock()
         .map_err(|_| "Project lock poisoned".to_string())?;
-    proj.frames.extend(imported);
-    proj.recompute_stats();
+    merge_imported_frames(&mut proj, imported);
     Ok(proj.clone())
 }
 
@@ -291,6 +239,16 @@ fn current_library_dir(state: &Arc<AppState>) -> Result<PathBuf, String> {
         .map_err(|_| "Library dir lock poisoned".to_string())
 }
 
+fn should_skip_external_save_catalog_overwrite(
+    conn: &rusqlite::Connection,
+    lib_dir: &Path,
+    project_id: &str,
+    wsheet_path: &Path,
+) -> bool {
+    !is_path_inside_sheets_dir(lib_dir, wsheet_path)
+        && has_managed_sheet_entry(conn, lib_dir, project_id)
+}
+
 fn index_saved_project_in_catalog(
     state: &Arc<AppState>,
     project: &WsheetProject,
@@ -301,11 +259,19 @@ fn index_saved_project_in_catalog(
     }
     if let Ok(lib_dir) = current_library_dir(state) {
         if ensure_library_structure(&lib_dir).is_ok() {
-            let presets = all_presets(Some(&state.app_config_dir));
-            let preset = find_preset(&presets, &project.film_stock_id);
-            let thumb_out = thumb_path_for_sheet(&lib_dir, &project.id);
-            let thumb_str = render_catalog_thumbnail(project, &preset, &thumb_out).ok();
             if let Ok(mut conn) = open_catalog_db(&lib_dir) {
+                if should_skip_external_save_catalog_overwrite(
+                    &conn,
+                    &lib_dir,
+                    &project.id,
+                    wsheet_path,
+                ) {
+                    return;
+                }
+                let presets = all_presets(Some(&state.app_config_dir));
+                let preset = find_preset(&presets, &project.film_stock_id);
+                let thumb_out = thumb_path_for_sheet(&lib_dir, &project.id);
+                let thumb_str = render_catalog_thumbnail(project, &preset, &thumb_out).ok();
                 let _ = upsert_sheet(&mut conn, project, wsheet_path, thumb_str.as_deref());
             }
         }
@@ -362,8 +328,45 @@ pub fn open_wsheet_project(
         .project
         .lock()
         .map_err(|_| "Project lock poisoned".to_string())?;
+    if let Ok(mut unacked) = state.unacked_live_frame_ids.lock() {
+        unacked.clear();
+    }
     *guard = project.clone();
     Ok(project)
+}
+
+fn patch_relinked_frames(
+    current: &mut WsheetProject,
+    relinked_source: &WsheetProject,
+    frame_ids: &[String],
+) {
+    let current_proj_parent = current
+        .project_path
+        .as_deref()
+        .and_then(|p| Path::new(p).parent())
+        .map(Path::to_path_buf);
+
+    for fid in frame_ids {
+        let Some(updated_frame) = relinked_source.frames.iter().find(|f| &f.id == fid) else {
+            continue;
+        };
+        let Some(target_frame) = current.frames.iter_mut().find(|f| &f.id == fid) else {
+            continue;
+        };
+        target_frame.original_filename = updated_frame.original_filename.clone();
+        target_frame.source_abs_path = updated_frame.source_abs_path.clone();
+        target_frame.source_rel_path = match (&current_proj_parent, &target_frame.source_abs_path) {
+            (Some(base), Some(abs)) => compute_relative_path(base, Path::new(abs)),
+            _ => updated_frame.source_rel_path.clone(),
+        };
+        target_frame.cached_preview_path = updated_frame.cached_preview_path.clone();
+        target_frame.cached_source_path = updated_frame.cached_source_path.clone();
+        target_frame.source_missing = updated_frame.source_missing;
+        target_frame.width = updated_frame.width;
+        target_frame.height = updated_frame.height;
+    }
+    refresh_source_links(current);
+    current.recompute_stats();
 }
 
 #[tauri::command]
@@ -380,11 +383,15 @@ pub async fn relink_frame_command(
             .clone()
     };
     let cache_root = state.cache_root_dir.clone();
+    let frame_id_for_worker = frame_id.clone();
 
     let updated = tokio::task::spawn_blocking(move || {
-        relink_single_frame(&mut project_clone, &frame_id, Path::new(&new_path), &cache_root)?;
-        refresh_source_links(&mut project_clone);
-        project_clone.recompute_stats();
+        relink_single_frame(
+            &mut project_clone,
+            &frame_id_for_worker,
+            Path::new(&new_path),
+            &cache_root,
+        )?;
         Ok::<WsheetProject, String>(project_clone)
     })
     .await
@@ -394,8 +401,8 @@ pub async fn relink_frame_command(
         .project
         .lock()
         .map_err(|_| "Project lock poisoned".to_string())?;
-    *guard = updated.clone();
-    Ok(updated)
+    patch_relinked_frames(&mut guard, &updated, &[frame_id]);
+    Ok(guard.clone())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -418,9 +425,8 @@ pub async fn relink_folder_command(
     };
     let cache_root = state.cache_root_dir.clone();
 
-    let (updated, report) = tokio::task::spawn_blocking(move || {
+    let (updated, mut report) = tokio::task::spawn_blocking(move || {
         let report = relink_folder_batch(&mut project_clone, Path::new(&folder_path), &cache_root)?;
-        project_clone.recompute_stats();
         Ok::<(WsheetProject, RelinkReport), String>((project_clone, report))
     })
     .await
@@ -430,10 +436,11 @@ pub async fn relink_folder_command(
         .project
         .lock()
         .map_err(|_| "Project lock poisoned".to_string())?;
-    *guard = updated.clone();
+    patch_relinked_frames(&mut guard, &updated, &report.matched_frame_ids);
+    report.still_missing_count = guard.frames.iter().filter(|f| f.source_missing).count();
 
     Ok(FolderRelinkResponse {
-        project: updated,
+        project: guard.clone(),
         report,
     })
 }
@@ -508,19 +515,20 @@ pub fn import_manifest_file(
         project.format = fmt.clone();
         project.layout = fmt.default_layout();
     }
+    let has_explicit_cameras = manifest.cameras.is_some();
+    let has_explicit_lenses = manifest.lenses.is_some();
     if let Some(cams) = manifest.cameras {
         project.cameras = cams;
     }
     if let Some(lenses) = manifest.lenses {
         project.lenses = lenses;
     }
-    if project.cameras.is_empty() && project.lenses.is_empty() {
+    if !has_explicit_cameras && !has_explicit_lenses {
         if let Some(cam) = manifest.camera_lens {
             project.camera_lens = cam;
+            project.cameras.clear();
+            project.lenses.clear();
         }
-    } else if let Some(cam) = manifest.camera_lens {
-        // Keep legacy camera_lens only if explicit arrays weren't provided
-        let _ = cam;
     }
     if let Some(proc) = manifest.development_process {
         project.development_process = proc;
@@ -539,31 +547,33 @@ pub fn import_manifest_file(
     }
 
     let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
-    let assets_dir = assets_dir_for_project(None, &state.cache_root_dir);
-    let _ = fs::create_dir_all(assets_dir.join("previews"));
-
-    let mut imported_frames: Vec<(usize, FrameItem)> = manifest
+    let resolved_files: Vec<PathBuf> = manifest
         .files
-        .par_iter()
-        .enumerate()
-        .filter_map(|(idx, file_str)| {
+        .iter()
+        .map(|file_str| {
             let p = PathBuf::from(file_str);
-            let resolved = if p.is_absolute() {
+            if p.is_absolute() {
                 p
             } else {
                 manifest_dir.join(p)
-            };
-            if resolved.is_file() {
-                import_disk_frame(&resolved, None, &state.cache_root_dir, idx)
-                    .ok()
-                    .map(|frame| (idx, frame))
-            } else {
-                None
             }
         })
+        .filter(|p| p.is_file())
         .collect();
-    imported_frames.sort_by_key(|(idx, _)| *idx);
-    project.frames = imported_frames.into_iter().map(|(_, f)| f).collect();
+
+    if !resolved_files.is_empty() {
+        project.frames = crate::assets::import_disk_batch_with_progress(
+            &resolved_files,
+            None,
+            &state.cache_root_dir,
+            0,
+            |evt| {
+                if let Some(handle) = app {
+                    let _ = handle.emit("warmsheet://import-progress", evt);
+                }
+            },
+        )?;
+    }
     project.recompute_stats();
 
     {
@@ -571,6 +581,9 @@ pub fn import_manifest_file(
             .project
             .lock()
             .map_err(|_| "Project lock poisoned".to_string())?;
+        if let Ok(mut unacked) = state.unacked_live_frame_ids.lock() {
+            unacked.clear();
+        }
         *guard = project.clone();
     }
 
@@ -579,20 +592,6 @@ pub fn import_manifest_file(
     }
 
     Ok(project)
-}
-
-#[tauri::command]
-pub async fn import_manifest_command(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    manifest_path: String,
-) -> Result<WsheetProject, String> {
-    let state_arc = Arc::clone(&state);
-    tokio::task::spawn_blocking(move || {
-        import_manifest_file(&state_arc, Path::new(&manifest_path), Some(&app))
-    })
-    .await
-    .map_err(|e| format!("Manifest worker error: {e}"))?
 }
 
 // =========================================================================
@@ -619,6 +618,9 @@ pub fn switch_catalog_for_state(
             .project
             .lock()
             .map_err(|_| "Project lock poisoned".to_string())?;
+        if let Ok(mut unacked) = state.unacked_live_frame_ids.lock() {
+            unacked.clear();
+        }
         *proj_guard = WsheetProject::default();
     }
     if let Some(handle) = app {
@@ -676,43 +678,6 @@ pub fn get_catalog_info(state: State<'_, Arc<AppState>>) -> Result<CatalogInfo, 
 }
 
 #[tauri::command]
-pub async fn set_catalog_library_dir(
-    state: State<'_, Arc<AppState>>,
-    new_dir: String,
-) -> Result<CatalogInfo, String> {
-    let trimmed = new_dir.trim();
-    if trimmed.is_empty() {
-        return Err("Library directory path cannot be empty".to_string());
-    }
-    let next_path = PathBuf::from(trimmed);
-    let config_dir = state.app_config_dir.clone();
-    let state_arc = Arc::clone(&state);
-
-    let info = tokio::task::spawn_blocking(move || {
-        ensure_library_structure(&next_path)?;
-        let canonical = fs::canonicalize(&next_path).unwrap_or(next_path);
-        save_library_dir(&config_dir, &canonical)?;
-        let presets = all_presets(Some(&config_dir));
-        let _ = rescan_library(&canonical, &presets)?;
-        let conn = open_catalog_db(&canonical)?;
-        let info = get_catalog_info_with_config(&conn, &canonical, Some(&config_dir))?;
-        {
-            let mut guard = state_arc
-                .library_dir
-                .lock()
-                .map_err(|_| "Library dir lock poisoned".to_string())?;
-            *guard = canonical;
-        }
-        set_catalog_ready(&state_arc, true);
-        Ok::<CatalogInfo, String>(info)
-    })
-    .await
-    .map_err(|e| format!("Library switch worker error: {e}"))??;
-
-    Ok(info)
-}
-
-#[tauri::command]
 pub async fn create_catalog_package(
     state: State<'_, Arc<AppState>>,
     parent_dir: String,
@@ -742,6 +707,9 @@ pub async fn create_catalog_package(
                 .project
                 .lock()
                 .map_err(|_| "Project lock poisoned".to_string())?;
+            if let Ok(mut unacked) = state_arc.unacked_live_frame_ids.lock() {
+                unacked.clear();
+            }
             *proj_guard = WsheetProject::default();
         }
         Ok::<CatalogInfo, String>(info)
@@ -804,9 +772,12 @@ pub fn reveal_catalog_in_finder(state: State<'_, Arc<AppState>>) -> Result<(), S
     }
     #[cfg(target_os = "windows")]
     {
-        let path_str = lib_dir.to_string_lossy().to_string();
+        use std::os::windows::process::CommandExt;
+        let clean_path = strip_windows_verbatim_prefix(lib_dir)
+            .to_string_lossy()
+            .replace('/', "\\");
         std::process::Command::new("explorer")
-            .arg(format!("/select,{path_str}"))
+            .raw_arg(format!("/select,\"{}\"", clean_path))
             .spawn()
             .map_err(|e| format!("탐색기에서 열기에 실패했습니다: {e}"))?;
     }
@@ -878,7 +849,9 @@ pub fn query_catalog_sheets(
         return Ok(Vec::new());
     }
     let lib_dir = current_library_dir(&state)?;
-    ensure_library_structure(&lib_dir)?;
+    if !db_path(&lib_dir).is_file() {
+        ensure_library_structure(&lib_dir)?;
+    }
     let conn = open_catalog_db(&lib_dir)?;
     catalog_query_sheets(&conn, &filter)
 }
@@ -889,7 +862,9 @@ pub fn get_catalog_facets(state: State<'_, Arc<AppState>>) -> Result<CatalogFace
         return Ok(CatalogFacets::default());
     }
     let lib_dir = current_library_dir(&state)?;
-    ensure_library_structure(&lib_dir)?;
+    if !db_path(&lib_dir).is_file() {
+        ensure_library_structure(&lib_dir)?;
+    }
     let conn = open_catalog_db(&lib_dir)?;
     catalog_get_facets(&conn)
 }
@@ -943,7 +918,15 @@ pub fn delete_catalog_sheet(
     }
     let lib_dir = current_library_dir(&state)?;
     let conn = open_catalog_db(&lib_dir)?;
-    catalog_delete_sheet(&conn, &sheet_id, delete_files)
+    let deleted = catalog_delete_sheet(&conn, &lib_dir, &sheet_id, delete_files)?;
+    if delete_files {
+        if let Ok(mut proj) = state.project.lock() {
+            if proj.id == sheet_id {
+                proj.project_path = None;
+            }
+        }
+    }
+    Ok(deleted)
 }
 
 // =========================================================================
@@ -954,44 +937,28 @@ pub fn custom_editors_path(app_config_dir: &Path) -> PathBuf {
     app_config_dir.join(CUSTOM_EDITORS_FILENAME)
 }
 
-fn strip_trailing_app_separators(raw: &str) -> String {
-    let trimmed_ws = raw.trim();
-    if trimmed_ws.len() <= 1 {
-        return trimmed_ws.to_string();
-    }
-    let trimmed = trimmed_ws.trim_end_matches(|c| c == '/' || c == '\\');
-    if trimmed.is_empty() {
-        trimmed_ws
-            .chars()
-            .next()
-            .map(|c| c.to_string())
-            .unwrap_or_default()
-    } else if trimmed.len() == 2 && trimmed.ends_with(':') {
-        format!("{trimmed}\\")
-    } else {
-        trimmed.to_string()
-    }
-}
-
 fn normalize_app_path_key(path: &Path) -> String {
-    let pre_cleaned = strip_trailing_app_separators(&path.to_string_lossy());
+    let raw_lossy = path.to_string_lossy();
+    let pre_cleaned = strip_trailing_separators_str(&raw_lossy).to_string();
     let resolved = fs::canonicalize(&pre_cleaned)
+        .map(strip_windows_verbatim_prefix)
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or(pre_cleaned);
-    let cleaned = strip_trailing_app_separators(&resolved);
+    let cleaned = strip_trailing_separators_str(&resolved);
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         cleaned.to_lowercase()
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        cleaned
+        cleaned.to_string()
     }
 }
 
 fn derive_app_display_name(app_path: &Path) -> String {
-    let cleaned_str = strip_trailing_app_separators(&app_path.to_string_lossy());
-    let cleaned_path = Path::new(&cleaned_str);
+    let raw_lossy = app_path.to_string_lossy();
+    let cleaned_str = strip_trailing_separators_str(&raw_lossy);
+    let cleaned_path = Path::new(cleaned_str);
     if let Some(stem) = cleaned_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1008,7 +975,7 @@ fn derive_app_display_name(app_path: &Path) -> String {
     {
         return name.to_string();
     }
-    cleaned_str
+    cleaned_str.to_string()
 }
 
 pub fn load_custom_editors(app_config_dir: &Path) -> Vec<ExternalEditorApp> {
@@ -1023,7 +990,7 @@ pub fn load_custom_editors(app_config_dir: &Path) -> Vec<ExternalEditorApp> {
     let mut seen = HashSet::new();
     let mut cleaned = Vec::new();
     for mut item in items {
-        let clean_path = strip_trailing_app_separators(&item.path);
+        let clean_path = strip_trailing_separators_str(&item.path).to_string();
         if clean_path.is_empty() {
             continue;
         }
@@ -1047,7 +1014,8 @@ pub fn save_custom_editor(
     app_config_dir: &Path,
     app_path: &Path,
 ) -> Result<Vec<ExternalEditorApp>, String> {
-    let clean_path = strip_trailing_app_separators(&app_path.to_string_lossy());
+    let raw_lossy = app_path.to_string_lossy();
+    let clean_path = strip_trailing_separators_str(&raw_lossy).to_string();
     if clean_path.is_empty() {
         return Err("선택한 앱 경로가 비어 있습니다.".to_string());
     }
@@ -1130,7 +1098,8 @@ fn push_unique_editor(
     if !path.exists() {
         return;
     }
-    let clean_path = strip_trailing_app_separators(&path.to_string_lossy());
+    let raw_lossy = path.to_string_lossy();
+    let clean_path = strip_trailing_separators_str(&raw_lossy).to_string();
     if clean_path.is_empty() {
         return;
     }
@@ -1586,8 +1555,12 @@ pub fn reveal_file_in_finder(path: String) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        let clean_path = strip_windows_verbatim_prefix(PathBuf::from(trimmed))
+            .to_string_lossy()
+            .replace('/', "\\");
         Command::new("explorer")
-            .arg(format!("/select,{trimmed}"))
+            .raw_arg(format!("/select,\"{}\"", clean_path))
             .spawn()
             .map_err(|e| format!("탐색기에서 파일 열기에 실패했습니다: {e}"))?;
     }
@@ -1938,6 +1911,169 @@ mod tests {
         assert!(
             app_err.contains("선택한 앱을 찾을 수 없습니다"),
             "Expected Korean missing-app message, got: {app_err}"
+        );
+    }
+
+    fn make_test_frame(id: &str, filename: &str) -> FrameItem {
+        FrameItem {
+            id: id.to_string(),
+            index: 0,
+            frame_number: String::new(),
+            original_filename: filename.to_string(),
+            source_rel_path: None,
+            source_abs_path: None,
+            cached_preview_path: None,
+            cached_source_path: None,
+            source_missing: false,
+            is_live_ingested: false,
+            width: 1200,
+            height: 800,
+            crop: crate::model::FrameCrop::default(),
+            marker: crate::model::FrameMarker::default(),
+            shot_date: None,
+            camera: None,
+            lens: None,
+        }
+    }
+
+    #[test]
+    fn race_defense_unacked_live_frames_import_dedup_and_relink_patch() {
+        // 1. apply_project_update_locked preserves unacked live frames until acked, then allows deletion
+        let mut current = WsheetProject::default();
+        let f1 = make_test_frame("disk-1", "01.jpg");
+        let mut l1 = make_test_frame("live-1", "live_01.jpg");
+        l1.is_live_ingested = true;
+        let mut l2 = make_test_frame("live-2", "live_02.jpg");
+        l2.is_live_ingested = true;
+        current.frames = vec![f1.clone(), l1.clone(), l2.clone()];
+        current.recompute_stats();
+        let mut unacked = vec!["live-1".to_string(), "live-2".to_string()];
+
+        // Frontend snapshot sent after seeing live-1, before seeing live-2
+        let mut snap1 = current.clone();
+        snap1.roll_title = "EDITED TITLE".to_string();
+        snap1.frames = vec![f1.clone(), l1.clone()];
+        let after_snap1 = apply_project_update_locked(&mut current, &mut unacked, snap1);
+        assert_eq!(after_snap1.roll_title, "EDITED TITLE");
+        assert_eq!(after_snap1.frames.len(), 3);
+        assert_eq!(after_snap1.frames[2].id, "live-2");
+        assert_eq!(unacked, vec!["live-2".to_string()]);
+
+        // Frontend later sends snapshot containing live-2 AND having deleted live-1
+        let mut snap2 = after_snap1.clone();
+        snap2.frames = vec![f1.clone(), l2.clone()];
+        let after_snap2 = apply_project_update_locked(&mut current, &mut unacked, snap2);
+        assert_eq!(after_snap2.frames.len(), 2);
+        assert_eq!(after_snap2.frames[0].id, "disk-1");
+        assert_eq!(after_snap2.frames[1].id, "live-2");
+        assert!(unacked.is_empty());
+
+        // 2. merge_imported_frames updates existing frame.id without duplicating and appends new IDs
+        let mut proj = WsheetProject::default();
+        let mut existing = make_test_frame("imp-1", "old.jpg");
+        existing.marker.kind = crate::model::MarkerKind::Pick;
+        proj.frames.push(existing);
+
+        let mut imp1 = make_test_frame("imp-1", "01.png");
+        imp1.width = 3600;
+        imp1.height = 2400;
+        let imp2 = make_test_frame("imp-2", "02.png");
+        merge_imported_frames(&mut proj, vec![imp1, imp2]);
+
+        assert_eq!(proj.frames.len(), 2);
+        assert_eq!(proj.frames[0].id, "imp-1");
+        assert_eq!(proj.frames[0].original_filename, "01.png");
+        assert_eq!(proj.frames[0].width, 3600);
+        assert_eq!(proj.frames[0].marker.kind, crate::model::MarkerKind::Pick);
+        assert_eq!(proj.frames[0].index, 0);
+        assert_eq!(proj.frames[0].frame_number, "1");
+        assert_eq!(proj.frames[1].id, "imp-2");
+        assert_eq!(proj.frames[1].index, 1);
+        assert_eq!(proj.frames[1].frame_number, "2");
+
+        // 3. patch_relinked_frames patches only relinked frame paths/dims without overwriting concurrent title/frames
+        let mut live_state = proj.clone();
+        live_state.roll_title = "CONCURRENT TITLE CHANGE".to_string();
+        live_state.frames.push(make_test_frame("live-during-relink", "live.jpg"));
+
+        let mut stale_worker_clone = proj.clone();
+        stale_worker_clone.roll_title = "STALE TITLE".to_string();
+        stale_worker_clone.frames[0].width = 4800;
+        stale_worker_clone.frames[0].height = 3200;
+        stale_worker_clone.frames[0].cached_preview_path = Some("/tmp/new_prev.jpg".into());
+
+        patch_relinked_frames(&mut live_state, &stale_worker_clone, &["imp-1".to_string()]);
+        assert_eq!(live_state.roll_title, "CONCURRENT TITLE CHANGE");
+        assert_eq!(live_state.frames.len(), 3);
+        assert_eq!(live_state.frames[0].width, 4800);
+        assert_eq!(
+            live_state.frames[0].cached_preview_path.as_deref(),
+            Some("/tmp/new_prev.jpg")
+        );
+    }
+
+    #[test]
+    fn manifest_import_clears_default_leica_for_camera_lens_and_external_save_preserves_managed_db_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        let cache_dir = tmp.path().join("cache");
+        let docs_dir = tmp.path().join("docs");
+        let lib_dir = docs_dir.join(DEFAULT_CATALOG_PACKAGE_NAME);
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        ensure_library_structure(&lib_dir).unwrap();
+
+        let state = Arc::new(AppState {
+            project: Mutex::new(WsheetProject::default()),
+            unacked_live_frame_ids: Mutex::new(vec!["stale-live-id".into()]),
+            app_config_dir: config_dir,
+            cache_root_dir: cache_dir,
+            default_parent_dir: docs_dir,
+            library_dir: Mutex::new(lib_dir.clone()),
+            catalog_ready: Mutex::new(true),
+            warmscan_server_ready: Mutex::new(false),
+        });
+
+        let scan_img = tmp.path().join("manifest_cut_01.png");
+        write_test_png(&scan_img, 150, 120, 90);
+        let manifest_path = tmp.path().join("warmscan_manifest.json");
+        fs::write(
+            &manifest_path,
+            serde_json::json!({
+                "roll_title": "MANIFEST ROLL",
+                "camera_lens": "Contax G2 · 45mm f/2 Planar",
+                "files": ["manifest_cut_01.png"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let imported = import_manifest_file(&state, &manifest_path, None).unwrap();
+        assert_eq!(imported.roll_title, "MANIFEST ROLL");
+        assert_eq!(imported.cameras, vec!["Contax G2"]);
+        assert_eq!(imported.lenses, vec!["45mm f/2 Planar"]);
+        assert_eq!(imported.camera_lens, "Contax G2 · 45mm f/2 Planar");
+        assert_eq!(imported.frames.len(), 1);
+        assert!(state.unacked_live_frame_ids.lock().unwrap().is_empty());
+
+        // Index as a managed sheet inside <library_dir>/sheets/, then verify external Save As skips DB overwrite
+        let managed_path = resolve_managed_sheet_path(&lib_dir, &imported);
+        fs::create_dir_all(managed_path.parent().unwrap()).unwrap();
+        fs::write(&managed_path, serde_json::to_string_pretty(&imported).unwrap()).unwrap();
+        index_saved_project_in_catalog(&state, &imported, &managed_path);
+
+        let external_backup = tmp.path().join("external_backup").join("backup.wsheet");
+        fs::create_dir_all(external_backup.parent().unwrap()).unwrap();
+        fs::write(&external_backup, serde_json::to_string_pretty(&imported).unwrap()).unwrap();
+        index_saved_project_in_catalog(&state, &imported, &external_backup);
+
+        let conn = open_catalog_db(&lib_dir).unwrap();
+        let rows = catalog_query_sheets(&conn, &CatalogFilter::default()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            PathBuf::from(&rows[0].wsheet_path),
+            managed_path,
+            "Managed catalog wsheet_path must not be overwritten by external Save As backup path"
         );
     }
 }

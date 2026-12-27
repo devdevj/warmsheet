@@ -259,6 +259,25 @@ pub fn detect_edge_burn_from_pixmap(pm: &Pixmap, from_left: bool) -> f32 {
     })
 }
 
+/// Downsamples high-resolution export frame pixmaps to at most 180px width before edge-burn
+/// detection so thin outer 1-2px scanner mask borders match `detect_roll_burn_bleed` 1:1.
+fn detect_edge_burn_for_export_pixmap(pm: &Pixmap, from_left: bool) -> f32 {
+    const MAX_DETECT_W: u32 = 180;
+    let w = pm.width();
+    let h = pm.height();
+    if w == 0 || h == 0 {
+        return 0.0;
+    }
+    if w <= MAX_DETECT_W {
+        return detect_edge_burn_from_pixmap(pm, from_left);
+    }
+    let target_w = MAX_DETECT_W;
+    let target_h = ((h as f32 * (target_w as f32 / w as f32)).round() as u32).max(1);
+    let rgb = pixmap_to_rgb_image(pm);
+    let downsampled = image::imageops::resize(&rgb, target_w, target_h, FilterType::Triangle);
+    detect_edge_burn_from_rgb(&downsampled, from_left)
+}
+
 /// Detects leader (first frame, left edge) and tail (last frame, right edge) burn ratios
 /// using lightweight cropped previews matching each frame's current crop & format aspect ratio.
 pub fn detect_roll_burn_bleed(project: &WsheetProject) -> RollBurnDetection {
@@ -488,10 +507,19 @@ fn apply_optical_burn_bleed(strip_pm: &mut Pixmap, params: &StripBurnParams) {
 
 fn parse_hex_rgb(hex: &str) -> (u8, u8, u8) {
     let clean = hex.trim().trim_start_matches('#');
-    if clean.len() >= 6 {
-        let r = u8::from_str_radix(&clean[0..2], 16).unwrap_or(20);
-        let g = u8::from_str_radix(&clean[2..4], 16).unwrap_or(20);
-        let b = u8::from_str_radix(&clean[4..6], 16).unwrap_or(24);
+    if clean.len() >= 6 && clean.is_ascii() {
+        let r = clean
+            .get(0..2)
+            .and_then(|s| u8::from_str_radix(s, 16).ok())
+            .unwrap_or(20);
+        let g = clean
+            .get(2..4)
+            .and_then(|s| u8::from_str_radix(s, 16).ok())
+            .unwrap_or(20);
+        let b = clean
+            .get(4..6)
+            .and_then(|s| u8::from_str_radix(s, 16).ok())
+            .unwrap_or(24);
         (r, g, b)
     } else {
         (20, 20, 24)
@@ -1672,8 +1700,8 @@ fn render_cropped_frame_pixmap(
     }
 
     let (cx, cy, cw, ch) = compute_crop_rect(sw, sh, target_w, target_h, zoom, dx, dy);
-    let cropped = image::imageops::crop_imm(rgb, cx, cy, cw, ch).to_image();
-    let resized = image::imageops::resize(&cropped, target_w, target_h, FilterType::Triangle);
+    let cropped = image::imageops::crop_imm(rgb, cx, cy, cw, ch);
+    let resized = image::imageops::resize(&*cropped, target_w, target_h, FilterType::Triangle);
 
     let mut pm = Pixmap::new(target_w, target_h)?;
     let dst = pm.pixels_mut();
@@ -2933,8 +2961,16 @@ where
     let strips_top = margin_top + header_h + if has_cut_markings { 52.0 } else { 18.0 } * scale_f;
     let strips_avail_h = (h_f - strips_top - margin_bottom).max(400.0 * scale_f);
     let strip_gap = if has_cut_markings { 62.0 } else { 26.0 } * scale_f;
-    let max_strip_h_by_height =
-        (strips_avail_h - strip_gap * (rows.saturating_sub(1) as f32)) / rows as f32;
+    let max_total_gap = strips_avail_h * 0.32;
+    let effective_strip_gap = if rows > 1 {
+        strip_gap.min(max_total_gap / (rows - 1) as f32)
+    } else {
+        0.0
+    };
+    let max_strip_h_by_height = ((strips_avail_h
+        - effective_strip_gap * (rows.saturating_sub(1) as f32))
+        / rows as f32)
+        .max(16.0 * scale_f);
 
     let frame_aspect = project.format.frame_aspect_ratio();
     let is_120 = project.format.is_120();
@@ -2975,7 +3011,12 @@ where
         let strip_w_mm = MM120_SIDE_PAD * 2.0
             + cols as f32 * frame_w_mm
             + (cols.saturating_sub(1) as f32) * MM120_FRAME_GAP;
-        let mm_scale = (content_w / strip_w_mm).min(max_strip_h_by_height / MM120_STRIP_H);
+        let full_strip_w_mm = if cols == 1 {
+            strip_w_mm.max(173.2)
+        } else {
+            strip_w_mm
+        };
+        let mm_scale = (content_w / full_strip_w_mm).min(max_strip_h_by_height / MM120_STRIP_H);
         (
             strip_w_mm * mm_scale,
             MM120_STRIP_H * mm_scale,
@@ -2988,12 +3029,13 @@ where
         )
     };
 
-    let strip_x_base = (w_f - strip_w) * 0.5;
-    let total_strips_h = rows as f32 * strip_h + (rows.saturating_sub(1) as f32) * strip_gap;
+    let strip_x_base = margin_x + (content_w - strip_w) * 0.5;
+    let total_strips_h =
+        rows as f32 * strip_h + (rows.saturating_sub(1) as f32) * effective_strip_gap;
     let strips_y_start = strips_top + ((strips_avail_h - total_strips_h).max(0.0) * 0.35);
 
     let proj_path = project.project_path.as_deref().map(Path::new);
-    let mut frame_rects: Vec<(String, f32, f32, f32, f32)> = Vec::new();
+    let mut frame_rects: Vec<(String, f32, f32, f32, f32, Transform)> = Vec::new();
 
     // Pre-decode, crop, and resize all frames in parallel across CPU cores via Rayon
     let fw_u = frame_w.round().max(2.0) as u32;
@@ -3083,7 +3125,13 @@ where
                 192u8,
                 145u8,
             ),
-            FilmCategory::ColorPositive => unreachable!(),
+            FilmCategory::ColorPositive => (
+                parse_hex_rgb(&preset.text_color),
+                parse_hex_rgb(&preset.glow_color),
+                preset.glow_strength,
+                232u8,
+                195u8,
+            ),
         }
     } else {
         (
@@ -3120,12 +3168,12 @@ where
             let lb = prepared_frames
                 .first()
                 .and_then(|o| o.as_ref())
-                .map(|pm| detect_edge_burn_from_pixmap(pm, true))
+                .map(|pm| detect_edge_burn_for_export_pixmap(pm, true))
                 .unwrap_or(0.0);
             let tb = prepared_frames
                 .last()
                 .and_then(|o| o.as_ref())
-                .map(|pm| detect_edge_burn_from_pixmap(pm, false))
+                .map(|pm| detect_edge_burn_for_export_pixmap(pm, false))
                 .unwrap_or(0.0);
             (lb, tb)
         }
@@ -3157,13 +3205,15 @@ where
                 + row_cols as f32 * frame_w
                 + (row_cols.saturating_sub(1) as f32) * frame_gap
         };
-        let row_strip_x = if align_right {
+        let row_strip_x = if is_120 && cols == 1 && row_strip_w < content_w {
+            margin_x + (content_w - row_strip_w) * 0.5
+        } else if align_right {
             strip_x_base + (strip_w - row_strip_w)
         } else {
             strip_x_base
         };
 
-        let strip_y = strips_y_start + row as f32 * (strip_h + strip_gap);
+        let strip_y = strips_y_start + row as f32 * (strip_h + effective_strip_gap);
         let strip_tilt_deg = if project.options.analog_feel {
             let h = hash_f32(1009 + row as u32 * 37);
             let mag = 0.10 + h * 0.18;
@@ -3988,11 +4038,12 @@ where
         // ------------------------------------------------------------------
         // Layer 3: Optical Contact Print Leader / Tail Burn Rebate Bleed
         // ------------------------------------------------------------------
-        let leader_base_x = if row_start_idx == 0 && row_cols > 0 && leader_burn > 0.0 {
-            Some(row_frame_fx[0] + leader_burn * frame_w)
-        } else {
-            None
-        };
+        let leader_base_x =
+            if total_frames > 0 && row_start_idx == 0 && row_cols > 0 && leader_burn > 0.0 {
+                Some(row_frame_fx[0] + leader_burn * frame_w)
+            } else {
+                None
+            };
         let tail_base_x = if total_frames > 0 && tail_burn > 0.0 {
             let last_idx = total_frames - 1;
             if last_idx >= row_start_idx && last_idx < row_start_idx + row_cols {
@@ -4106,6 +4157,8 @@ where
         //          burn bleed never alters interior photo pixels)
         // ------------------------------------------------------------------
         let gate_radius = (2.0 * scale_f).max(1.5);
+        let mut gate_mask = Mask::new(sw_u, sh_u);
+        let mut gate_mask_dirty = false;
         for col in 0..row_cols {
             let fx = row_frame_fx[col];
             let fy = rebate_h;
@@ -4126,31 +4179,36 @@ where
 
                 if let Some(frame) = frame_opt {
                     if let Some(frame_pm) = prepared_frames.get(frame_idx).and_then(|o| o.as_ref()) {
-                        if let Some(mut mask) = Mask::new(sw_u, sh_u) {
+                        if let Some(mask) = gate_mask.as_mut() {
+                            if gate_mask_dirty {
+                                mask.data_mut().fill(0);
+                            }
                             mask.fill_path(
                                 &gate_path,
                                 FillRule::Winding,
                                 true,
                                 Transform::identity(),
                             );
+                            gate_mask_dirty = true;
                             strip_pm.draw_pixmap(
                                 fx.round() as i32,
                                 fy.round() as i32,
                                 frame_pm.as_ref(),
                                 &PixmapPaint::default(),
                                 Transform::identity(),
-                                Some(&mask),
+                                Some(&*mask),
                             );
                         }
                     }
 
-                    // Record sheet-space frame rect for frame-anchored notes and unclipped grease-pencil markers
+                    // Record sheet-space frame rect and row transform for frame-anchored notes and unclipped grease-pencil markers
                     frame_rects.push((
                         frame.id.clone(),
                         row_strip_x + fx,
                         strip_y + fy,
                         frame_w,
                         frame_h,
+                        strip_xf,
                     ));
                 }
             }
@@ -4170,7 +4228,7 @@ where
             let frame_idx = row_start_idx + col;
             if let Some(frame) = project.frames.get(frame_idx) {
                 if !matches!(frame.marker.kind, MarkerKind::None) {
-                    if let Some((_, sfx, sfy, fw, fh)) =
+                    if let Some((_, sfx, sfy, fw, fh, _)) =
                         frame_rects.iter().find(|r| r.0 == frame.id)
                     {
                         draw_grease_pencil_marker(
@@ -4301,16 +4359,21 @@ fn draw_marker_note(
     sheet_w: f32,
     sheet_h: f32,
     scale_f: f32,
-    frame_rects: &[(String, f32, f32, f32, f32)],
+    frame_rects: &[(String, f32, f32, f32, f32, Transform)],
 ) {
     let (nx, ny) = match &note.anchor {
         NoteAnchor::Sheet => (note.x * sheet_w, note.y * sheet_h),
         NoteAnchor::Frame { frame_id } => {
-            if let Some((_, fx, fy, fw, fh)) = frame_rects.iter().find(|r| &r.0 == frame_id) {
-                (fx + note.x * fw, fy + note.y * fh)
-            } else {
-                (note.x * sheet_w, note.y * sheet_h)
-            }
+            let Some((_, fx, fy, fw, fh, strip_xf)) =
+                frame_rects.iter().find(|r| &r.0 == frame_id)
+            else {
+                return;
+            };
+            let px = fx + note.x * fw;
+            let py = fy + note.y * fh;
+            let mut pt = tiny_skia::Point::from_xy(px, py);
+            strip_xf.map_point(&mut pt);
+            (pt.x, pt.y)
         }
     };
 
@@ -4456,6 +4519,7 @@ pub fn render_catalog_thumbnail(
     }
     let pixmap = render_contact_sheet_pixmap(project, preset, &ExportResolution::CatalogThumb)?;
     let rgb = pixmap_to_rgb_image(&pixmap);
+    drop(pixmap);
     let (w, h) = rgb.dimensions();
     let file = File::create(out_path)
         .map_err(|e| format!("Failed creating catalog thumbnail file: {e}"))?;
@@ -4514,6 +4578,7 @@ where
     });
 
     let rgb = pixmap_to_rgb_image(&pixmap);
+    drop(pixmap);
 
     let bytes_written = match req.format {
         ExportFormat::Png => {
@@ -6292,6 +6357,135 @@ mod tests {
         assert!(
             strip_or_red_right > sampled_h / 2,
             "Row 0 right area must contain the right-aligned 2-cut film strip (got {strip_or_red_right}/{sampled_h})"
+        );
+    }
+
+    #[test]
+    fn parse_hex_rgb_handles_non_ascii_korean_emoji_and_short_strings_without_panic() {
+        assert_eq!(parse_hex_rgb("#E5484D"), (0xE5, 0x48, 0x4D));
+        assert_eq!(parse_hex_rgb("  #46c37b  "), (0x46, 0xC3, 0x7B));
+        assert_eq!(parse_hex_rgb("e09f3e"), (0xE0, 0x9F, 0x3E));
+
+        // 6-byte and longer multibyte UTF-8 strings (must never slice mid-codepoint)
+        assert_eq!(parse_hex_rgb("한글"), (20, 20, 24));
+        assert_eq!(parse_hex_rgb("#한글"), (20, 20, 24));
+        assert_eq!(parse_hex_rgb("#가나다라마바"), (20, 20, 24));
+        assert_eq!(parse_hex_rgb("🎞️📷"), (20, 20, 24));
+        assert_eq!(parse_hex_rgb("#🔥✨🎨"), (20, 20, 24));
+
+        // Short, empty, or invalid hex inputs
+        assert_eq!(parse_hex_rgb(""), (20, 20, 24));
+        assert_eq!(parse_hex_rgb("#"), (20, 20, 24));
+        assert_eq!(parse_hex_rgb("#fff"), (20, 20, 24));
+        assert_eq!(parse_hex_rgb("12345"), (20, 20, 24));
+        assert_eq!(parse_hex_rgb("#ZZZZZZ"), (20, 20, 24));
+    }
+
+    #[test]
+    fn panoramic_120_6x12_50_cuts_with_markings_renders_without_negative_scale_and_centers_1col() {
+        use crate::model::FilmFormat;
+
+        let all = builtin_presets();
+        let portra = all.iter().find(|p| p.id == "kodak-portra-400").unwrap();
+        let velvia = all.iter().find(|p| p.id == "fuji-velvia-50").unwrap();
+
+        // 1. 50-cut 120_6x12 (50 rows in 1 column) with cut markings, tilted frame note, and orphan frame note
+        let mut project = WsheetProject::default();
+        project.format = FilmFormat::Format120_6x12;
+        project.layout = FilmFormat::Format120_6x12.default_layout();
+        project.options.analog_feel = true;
+        project.shot_dates = vec!["2026-12-10".into(), "2026-12-14".into()];
+        project.cameras = vec!["Linhof Technorama 612".into()];
+        project.lenses = vec!["58mm f/5.6".into()];
+        project.frames = make_test_frames(50);
+
+        for frame in &mut project.frames[12..28] {
+            frame.shot_date = Some("2026-12-14".into());
+        }
+        project.frames[35].lens = Some("135mm f/5.6".into());
+        project.split_markers.push(SplitMarker {
+            id: "sm-612-50".into(),
+            before_frame_id: "f-42".into(),
+            label: "파노라마 후반부".into(),
+            color: MarkerColor::Amber,
+            seed: 612,
+        });
+        project.notes.push(MarkerNote::new(
+            "KEEP HORIZON".into(),
+            0.5,
+            0.5,
+            NoteAnchor::Frame {
+                frame_id: "f-1".into(),
+            },
+            MarkerColor::White,
+        ));
+        project.notes.push(MarkerNote::new(
+            "ORPHAN NOTE".into(),
+            0.5,
+            0.5,
+            NoteAnchor::Frame {
+                frame_id: "deleted-frame-999".into(),
+            },
+            MarkerColor::Red,
+        ));
+        project.recompute_stats();
+
+        assert_eq!(project.layout.cols, 1);
+        assert_eq!(project.layout.total_rows_for(50), 50);
+        assert!(!compute_cut_markings(&project).is_empty());
+
+        let pm_thumb =
+            render_contact_sheet_pixmap(&project, portra, &ExportResolution::CatalogThumb).unwrap();
+        assert_eq!((pm_thumb.width(), pm_thumb.height()), (600, 750));
+
+        let pm_web =
+            render_contact_sheet_pixmap(&project, portra, &ExportResolution::Web2400).unwrap();
+        assert_eq!((pm_web.width(), pm_web.height()), (2400, 3000));
+
+        // 2. Verify 120_6x12 1-col horizontal centering (117.2 / 173.2 ≈ 67.7% of content_w)
+        //    and 0-cut empty guide sheet manual leader-burn suppression
+        let mut guide_612 = WsheetProject::default();
+        guide_612.format = FilmFormat::Format120_6x12;
+        guide_612.options.analog_feel = false;
+        guide_612.options.show_header_metadata = false;
+        guide_612.options.burn_bleed_mode = BurnBleedMode::Manual;
+        guide_612.options.leader_burn_width = Some(0.50);
+        guide_612.layout = SheetLayout {
+            preset_id: "1x1".into(),
+            cols: 1,
+            rows: 1,
+            target_frame_count: Some(1),
+            cut_anchor: StripCutAnchor::Start,
+        };
+
+        let pm_guide =
+            render_contact_sheet_pixmap(&guide_612, velvia, &ExportResolution::Web2400).unwrap();
+        let mm_scale = (2400.0 - 240.0) / 173.2_f32;
+        let strip_w = 117.2 * mm_scale;
+        let strip_h = MM120_STRIP_H * mm_scale;
+        let strip_x = 120.0 + (2160.0 - strip_w) * 0.5;
+        let strip_y = 110.0 + (2804.0 - strip_h) * 0.35;
+        let cy = (strip_y + strip_h * 0.5).round() as u32;
+
+        // Left & right content gutters outside centered 6x12 strip expose 5000K lightbox background
+        let left_gutter = pm_guide.pixel(200, cy).unwrap();
+        let right_gutter = pm_guide.pixel(2200, cy).unwrap();
+        let center_gate = pm_guide.pixel(1200, cy).unwrap();
+        assert!(left_gutter.red() > 210 && left_gutter.green() > 205);
+        assert!(right_gutter.red() > 210 && right_gutter.green() > 205);
+        assert!(center_gate.red() < 30 && center_gate.green() < 30 && center_gate.blue() < 30);
+
+        // Top-left 120 slim rebate stays unburned dark film base when total_frames == 0
+        let rebate_px = pm_guide
+            .pixel(
+                (strip_x + 5.6 * mm_scale).round() as u32,
+                (strip_y + 1.4 * mm_scale).round() as u32,
+            )
+            .unwrap();
+        assert!(
+            rebate_px.red() < 30 && rebate_px.green() < 30 && rebate_px.blue() < 30,
+            "Empty 0-cut guide sheet must not apply manual leader burn (got {:?})",
+            rebate_px
         );
     }
 }

@@ -16,8 +16,10 @@ import {
   formatCameraLensSummary,
   formatCutDistribution,
   formatDatesSummary,
+  formatLocalIsoDate,
   getEffectiveFrameMeta,
   getRollMetadataDefaults,
+  isImeComposing,
   normalizeFrameMetaAgainstDefaults,
   type BarcodeStyle,
   type BurnBleedMode,
@@ -93,9 +95,9 @@ interface InspectorProps {
 }
 
 const CATEGORY_LABELS: Record<FilmCategory, string> = {
-  color_negative: "COLOR NEGATIVE (26)",
-  color_positive: "COLOR POSITIVE / E-6 SLIDE (4)",
-  black_and_white: "B&W NEGATIVE (13)",
+  color_negative: "COLOR NEGATIVE",
+  color_positive: "COLOR POSITIVE / E-6 SLIDE",
+  black_and_white: "B&W NEGATIVE",
 };
 
 export const Inspector: React.FC<InspectorProps> = ({
@@ -164,13 +166,27 @@ export const Inspector: React.FC<InspectorProps> = ({
 
   const [exportFormat, setExportFormat] = useState<ExportFormat>("png");
   const [exportRes, setExportRes] = useState<ExportResolution>("print300");
-  const [newDateInput, setNewDateInput] = useState(() => new Date().toISOString().slice(0, 10));
+  const [newDateInput, setNewDateInput] = useState(() => formatLocalIsoDate());
   const [newCameraInput, setNewCameraInput] = useState("");
   const [newLensInput, setNewLensInput] = useState("");
   const [cutCameraDraft, setCutCameraDraft] = useState("");
   const [cutLensDraft, setCutLensDraft] = useState("");
   const skipCameraBlurRef = useRef(false);
   const skipLensBlurRef = useRef(false);
+
+  useEffect(() => {
+    if (!showCustomModal) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setShowCustomModal(false);
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [showCustomModal]);
 
   const rollDefaults = useMemo(
     () => getRollMetadataDefaults(project),
@@ -399,13 +415,26 @@ export const Inspector: React.FC<InspectorProps> = ({
   const currentFormatMeta = FORMAT_META[project.format];
 
   const handleCreateCustom = async () => {
-    const slug = customDraft.name
+    const trimmedName = customDraft.name.trim() || "Custom Film";
+    const slug = trimmedName
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-|-$/g, "");
+    const existingIds = new Set(presets.map((p) => p.id));
+    const baseId = `custom-${slug || Date.now().toString(36)}`;
+    let uniqueId = baseId;
+    if (existingIds.has(uniqueId)) {
+      const suffix = Date.now().toString(36).slice(-4);
+      uniqueId = `${baseId}-${suffix}`;
+      let counter = 2;
+      while (existingIds.has(uniqueId)) {
+        uniqueId = `${baseId}-${suffix}-${counter}`;
+        counter += 1;
+      }
+    }
     const preset: FilmStockPreset = {
-      id: `custom-${slug || Date.now()}`,
-      name: customDraft.name.trim() || "Custom Film",
+      id: uniqueId,
+      name: trimmedName,
       manufacturer: "Custom",
       category: customDraft.category,
       rebate_label: customDraft.blank_rebate ? "" : customDraft.rebate_label.trim(),
@@ -451,9 +480,17 @@ export const Inspector: React.FC<InspectorProps> = ({
             role="button"
             tabIndex={0}
             title="Delete custom preset"
+            aria-label={`Delete custom preset ${p.name}`}
             onClick={(e) => {
               e.stopPropagation();
               void onDeleteCustomPreset(p.id);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                e.stopPropagation();
+                void onDeleteCustomPreset(p.id);
+              }
             }}
             style={{ color: "var(--accent-red)", display: "inline-flex" }}
           >
@@ -629,19 +666,25 @@ export const Inspector: React.FC<InspectorProps> = ({
                 )}
                 {groupedPresets.cn.length > 0 && (
                   <>
-                    <div className="stock-category-header">{CATEGORY_LABELS.color_negative}</div>
+                    <div className="stock-category-header">
+                      {CATEGORY_LABELS.color_negative} ({groupedPresets.cn.length})
+                    </div>
                     {renderStockRows(groupedPresets.cn)}
                   </>
                 )}
                 {groupedPresets.cp.length > 0 && (
                   <>
-                    <div className="stock-category-header">{CATEGORY_LABELS.color_positive}</div>
+                    <div className="stock-category-header">
+                      {CATEGORY_LABELS.color_positive} ({groupedPresets.cp.length})
+                    </div>
                     {renderStockRows(groupedPresets.cp)}
                   </>
                 )}
                 {groupedPresets.bw.length > 0 && (
                   <>
-                    <div className="stock-category-header">{CATEGORY_LABELS.black_and_white}</div>
+                    <div className="stock-category-header">
+                      {CATEGORY_LABELS.black_and_white} ({groupedPresets.bw.length})
+                    </div>
                     {renderStockRows(groupedPresets.bw)}
                   </>
                 )}
@@ -1218,7 +1261,8 @@ export const Inspector: React.FC<InspectorProps> = ({
                     placeholder="Add camera (Enter)"
                     onChange={(e) => setNewCameraInput(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                      if (isImeComposing(e)) return;
+                      if (e.key === "Enter") {
                         e.preventDefault();
                         addChip("cameras", newCameraInput);
                         setNewCameraInput("");
@@ -1270,7 +1314,8 @@ export const Inspector: React.FC<InspectorProps> = ({
                     placeholder="Add lens (Enter)"
                     onChange={(e) => setNewLensInput(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                      if (isImeComposing(e)) return;
+                      if (e.key === "Enter") {
                         e.preventDefault();
                         addChip("lenses", newLensInput);
                         setNewLensInput("");
@@ -1521,12 +1566,14 @@ export const Inspector: React.FC<InspectorProps> = ({
                           commitCutCamera();
                         }}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                          if (isImeComposing(e)) return;
+                          if (e.key === "Enter") {
                             e.preventDefault();
                             skipCameraBlurRef.current = true;
                             commitCutCamera(undefined, true);
                             e.currentTarget.blur();
                           } else if (e.key === "Escape") {
+                            e.preventDefault();
                             skipCameraBlurRef.current = true;
                             setCutCameraDraft(currentNormCamera ?? "");
                             e.currentTarget.blur();
@@ -1583,12 +1630,14 @@ export const Inspector: React.FC<InspectorProps> = ({
                           commitCutLens();
                         }}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                          if (isImeComposing(e)) return;
+                          if (e.key === "Enter") {
                             e.preventDefault();
                             skipLensBlurRef.current = true;
                             commitCutLens(undefined, true);
                             e.currentTarget.blur();
                           } else if (e.key === "Escape") {
+                            e.preventDefault();
                             skipLensBlurRef.current = true;
                             setCutLensDraft(currentNormLens ?? "");
                             e.currentTarget.blur();
@@ -2176,7 +2225,13 @@ export const Inspector: React.FC<InspectorProps> = ({
       {/* Custom Film Stock Preset Modal */}
       {showCustomModal && (
         <div className="modal-backdrop" onClick={() => setShowCustomModal(false)}>
-          <div className="modal-box" onClick={(e) => e.stopPropagation()}>
+          <div
+            className="modal-box"
+            role="dialog"
+            aria-modal="true"
+            aria-label="New Custom Film Stock Preset"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="section-label">
               <span>NEW CUSTOM FILM STOCK PRESET</span>
             </div>
