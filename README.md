@@ -11,7 +11,7 @@
 [![SQLite](https://img.shields.io/badge/SQLite-rusqlite%20bundled-003B57?style=flat-square&logo=sqlite&logoColor=white)](#wcat-package-catalog--archive-stats)
 
 <p align="center">
-  <img src="./public/splash-bg.jpg" alt="WarmSheet — Standalone Analog Contact Sheet Studio" width="840" />
+  <img src="./public/readme-banner.jpg" alt="WarmSheet — Standalone Analog Contact Sheet Studio" width="840" />
 </p>
 
 **WarmSheet**는 아날로그 필름 스캔 이미지를 실제 암실 밀착 시트(Contact Sheet)의 물리 규격 그대로 렌더링·검수·아카이빙·고해상도 출력할 수 있는 **크로스플랫폼(macOS / Windows) 네이티브 데스크톱 스튜디오 앱**입니다.
@@ -127,6 +127,7 @@ warmsheet/
 │       └── windows-artifact.yml    # Windows 테스트 · NSIS/Standalone EXE 수동 빌드 CI
 ├── public/
 │   ├── manual.html                 # 오프라인/웹 겸용 단일 HTML 사용자 매뉴얼
+│   ├── readme-banner.jpg           # README 히어로 배너 (35mm 스프로킷 타이포그래피)
 │   └── splash-bg.jpg               # 다크룸 브랜드 스플래시 배경 이미지
 ├── src/                            # React + TypeScript 프론트엔드
 │   ├── App.tsx                     # 메인 스튜디오 레이아웃 · 상태 관리 · 단축키/모달 오케스트레이션
