@@ -33,7 +33,7 @@
 - **정밀 필름 엣지 마킹:** 2트랙 콤(Comb) DX 바코드, 시네마 Keykode, 프레임 번호 및 스톡 레터링을 정교하게 렌더링합니다.
 - **43종 내장 필름 프리셋 + 커스텀 JSON:** Kodak, Fujifilm, Ilford, Cinestill, Fomapan 등 43종 내장 프리셋을 제공하며 사용자 정의 JSON 프리셋을 추가할 수 있습니다.
 - **스마트 스트립 레이아웃 & 뒤쪽부터 필름 스트립 커팅 (`Strip Cut Anchor: START / END` · 첫 줄 우측 정렬):** 스캔 수량에 맞춘 `AUTO` 컷 수 자동 계산과 끊긴(Truncated) 스트립 렌더링을 지원하며, `END` 모드를 선택하면 뒤쪽부터 6컷·5컷 단위로 커팅하고 남은 첫 줄 스트립을 우측 끝선에 자동 정렬합니다(프리뷰 & 고해상도 내보내기 1:1 일치).
-- **A안 Optical Contact Print Leader / Tail Burn 리베이트 블리드 (`AUTO / OFF / MANUAL`):** 롤의 첫 컷 좌측 또는 마지막 컷 우측의 빛샘(탄 구간)을 자동 감지해 위·아래 리베이트와 외곽 테두리까지 암실 밀착인화 톤과 웜 할레이션으로 자연스럽게 연결합니다.
+- **Optical Contact Print Leader / Tail Burn 리베이트 블리드 (`AUTO / OFF / MANUAL`):** 롤의 첫 컷 좌측 또는 마지막 컷 우측의 빛샘(탄 구간)을 자동 감지해 위·아래 리베이트와 외곽 테두리까지 암실 밀착인화 톤과 웜 할레이션으로 자연스럽게 연결합니다.
 - **다크룸 & 라이트박스 서페이스:** Darkroom Contact Print, Film Base, E-6 5000K 라이트박스 모드를 제공하며 Darkroom Fiber Matte Paper 및 아크릴 라이트박스 텍스처를 화면 프리뷰와 고해상도 내보내기에서 1:1로 구현합니다.
 
 ### High-Speed Scan Import & Studio Editing
