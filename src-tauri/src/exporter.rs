@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Mask, Paint, PathBuilder, Pixmap, PixmapPaint, Point,
-    PremultipliedColorU8, Stroke, Transform,
+    BlendMode, Color, FillRule, FilterQuality, LineCap, LineJoin, Mask, Paint, PathBuilder,
+    Pattern, Pixmap, PixmapPaint, Point, PremultipliedColorU8, SpreadMode, Stroke, Transform,
 };
 
 static FONT_INTER: &[u8] = include_bytes!("../assets/fonts/Inter.ttf");
@@ -3261,38 +3261,73 @@ where
         );
 
         // Subtle 0.5-1px glass-contact physical edge highlight so #111114 strip reads cleanly on #09090B paper
-        let top_edge_alpha = if is_slide { 16 } else if use_contact_print { 26 } else { 20 };
-        let bot_edge_alpha = if is_slide { 12 } else if use_contact_print { 16 } else { 14 };
-        fill_rect(
-            &mut strip_pm,
-            0.0,
-            0.0,
-            row_strip_w,
-            (1.1 * scale_f).max(1.0),
-            Color::from_rgba8(255, 255, 255, top_edge_alpha),
-            Transform::identity(),
-        );
-        fill_rect(
-            &mut strip_pm,
-            0.0,
-            strip_h - (1.1 * scale_f).max(1.0),
-            row_strip_w,
-            (1.1 * scale_f).max(1.0),
-            Color::from_rgba8(255, 255, 255, bot_edge_alpha),
-            Transform::identity(),
-        );
-
-        // Subtle 1px vertical cut-edge highlight on truncated film strip (left edge if right-aligned, else right edge)
-        if is_truncated {
-            let cut_w = (1.2 * scale_f).max(1.0);
-            let cut_x = if align_right { 0.0 } else { row_strip_w - cut_w };
+        let is_tilted = strip_tilt_deg.abs() > 0.001;
+        let top_edge_alpha_base: u8 = if is_slide { 16 } else if use_contact_print { 26 } else { 20 };
+        let bot_edge_alpha_base: u8 = if is_slide { 12 } else if use_contact_print { 16 } else { 14 };
+        if is_tilted {
+            // Slightly wider & softer AA highlight when rotated so shallow tilt does not cause 1px Nyquist dot-flicker
+            let edge_h = (1.5 * scale_f).max(1.35);
+            let top_edge_alpha = ((top_edge_alpha_base as f32) * 0.80).round().clamp(1.0, 255.0) as u8;
+            let bot_edge_alpha = ((bot_edge_alpha_base as f32) * 0.80).round().clamp(1.0, 255.0) as u8;
+            fill_rect_aa(
+                &mut strip_pm,
+                0.0,
+                0.0,
+                row_strip_w,
+                edge_h,
+                Color::from_rgba8(255, 255, 255, top_edge_alpha),
+                Transform::identity(),
+            );
+            fill_rect_aa(
+                &mut strip_pm,
+                0.0,
+                (strip_h - edge_h).max(0.0),
+                row_strip_w,
+                edge_h,
+                Color::from_rgba8(255, 255, 255, bot_edge_alpha),
+                Transform::identity(),
+            );
+        } else {
+            let edge_h = (1.1 * scale_f).max(1.0);
             fill_rect(
+                &mut strip_pm,
+                0.0,
+                0.0,
+                row_strip_w,
+                edge_h,
+                Color::from_rgba8(255, 255, 255, top_edge_alpha_base),
+                Transform::identity(),
+            );
+            fill_rect(
+                &mut strip_pm,
+                0.0,
+                strip_h - edge_h,
+                row_strip_w,
+                edge_h,
+                Color::from_rgba8(255, 255, 255, bot_edge_alpha_base),
+                Transform::identity(),
+            );
+        }
+
+        // Subtle vertical cut-edge highlight on truncated film strip (left edge if right-aligned, else right edge)
+        if is_truncated {
+            let cut_alpha_base: u8 = if is_slide { 56 } else { 42 };
+            let (cut_w, cut_alpha) = if is_tilted {
+                (
+                    (1.5 * scale_f).max(1.35),
+                    ((cut_alpha_base as f32) * 0.80).round().clamp(1.0, 255.0) as u8,
+                )
+            } else {
+                ((1.2 * scale_f).max(1.0), cut_alpha_base)
+            };
+            let cut_x = if align_right { 0.0 } else { (row_strip_w - cut_w).max(0.0) };
+            fill_rect_aa(
                 &mut strip_pm,
                 cut_x,
                 0.0,
                 cut_w,
                 strip_h,
-                Color::from_rgba8(255, 255, 255, if is_slide { 56 } else { 42 }),
+                Color::from_rgba8(255, 255, 255, cut_alpha),
                 Transform::identity(),
             );
         }
@@ -4214,14 +4249,35 @@ where
             }
         }
 
-        // Composite the finished strip onto the contact sheet with analog micro-tilt
-        let paint = PixmapPaint {
-            opacity: 1.0,
-            blend_mode: tiny_skia::BlendMode::SourceOver,
-            quality: tiny_skia::FilterQuality::Bilinear,
-        };
+        // Composite the finished strip onto the contact sheet with analog micro-tilt.
+        // For rotated strips, use an analytically anti-aliased path + Bicubic pattern shader so shallow
+        // 0.10°~0.28° edges blend smoothly without 1px stair-stepping; keep fast `draw_pixmap` when unrotated.
         let draw_xf = Transform::from_translate(row_strip_x, strip_y).post_concat(strip_xf);
-        pixmap.draw_pixmap(0, 0, strip_pm.as_ref(), &paint, draw_xf, None);
+        if is_tilted {
+            if let Some(strip_rect) = tiny_skia::Rect::from_xywh(0.0, 0.0, row_strip_w, strip_h) {
+                let strip_path = PathBuilder::from_rect(strip_rect);
+                let strip_paint = Paint {
+                    shader: Pattern::new(
+                        strip_pm.as_ref(),
+                        SpreadMode::Pad,
+                        FilterQuality::Bicubic,
+                        1.0,
+                        Transform::identity(),
+                    ),
+                    blend_mode: BlendMode::SourceOver,
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                pixmap.fill_path(&strip_path, &strip_paint, FillRule::Winding, draw_xf, None);
+            }
+        } else {
+            let paint = PixmapPaint {
+                opacity: 1.0,
+                blend_mode: BlendMode::SourceOver,
+                quality: FilterQuality::Bilinear,
+            };
+            pixmap.draw_pixmap(0, 0, strip_pm.as_ref(), &paint, draw_xf, None);
+        }
 
         // Draw grease-pencil cut markers onto sheet pixmap (matching strip tilt) so ○ circles are never clipped at strip edges
         for col in 0..row_cols {
@@ -6487,5 +6543,106 @@ mod tests {
             "Empty 0-cut guide sheet must not apply manual leader burn (got {:?})",
             rebate_px
         );
+    }
+
+    #[test]
+    fn tilted_strip_edge_is_antialiased_when_analog_feel_enabled() {
+        let presets = builtin_presets();
+        let velvia = presets
+            .iter()
+            .find(|p| p.id == "fuji-velvia-50")
+            .expect("fuji-velvia-50 preset must exist");
+        let portra = presets
+            .iter()
+            .find(|p| p.id == "kodak-portra-400")
+            .expect("kodak-portra-400 preset must exist");
+
+        let assert_smooth_top_edge = |pm: &Pixmap, label: &str| {
+            // Find the top boundary y of the first strip across x = 220..2180 (inside margins, avoiding corners)
+            let mut aa_columns = 0usize;
+            let mut max_aa_run = 0usize;
+            let mut cur_aa_run = 0usize;
+            let mut distinct_mid_buckets = [false; 6]; // 6 brightness bands between dark strip and bright sheet
+            let mut transition_ys: Vec<u32> = Vec::new();
+
+            for x in 220..2180u32 {
+                // Scan downwards from near top of sheet to find the first transition from bright sheet (>190) to dark strip (<60)
+                let mut found_dark_y: Option<u32> = None;
+                for y in 60..600u32 {
+                    let px = pm.pixel(x, y).unwrap();
+                    let luma = (px.red() as u32 * 299 + px.green() as u32 * 587 + px.blue() as u32 * 114) / 1000;
+                    if luma < 60 {
+                        found_dark_y = Some(y);
+                        break;
+                    }
+                }
+                let dark_y = found_dark_y.unwrap_or_else(|| {
+                    panic!("{label}: failed to find dark strip edge at x={x}")
+                });
+                transition_ys.push(dark_y);
+
+                // Check pixels just above the first dark pixel (dark_y - 2 .. dark_y) for intermediate AA blending
+                let mut has_aa = false;
+                for y in dark_y.saturating_sub(2)..dark_y {
+                    let px = pm.pixel(x, y).unwrap();
+                    let luma = (px.red() as u32 * 299 + px.green() as u32 * 587 + px.blue() as u32 * 114) / 1000;
+                    if (60..=190).contains(&luma) {
+                        has_aa = true;
+                        let bucket = ((luma - 60) * 6 / 131).min(5) as usize;
+                        distinct_mid_buckets[bucket] = true;
+                    }
+                }
+                if has_aa {
+                    aa_columns += 1;
+                    cur_aa_run += 1;
+                    if cur_aa_run > max_aa_run {
+                        max_aa_run = cur_aa_run;
+                    }
+                } else {
+                    cur_aa_run = 0;
+                }
+            }
+
+            let min_y = *transition_ys.iter().min().unwrap();
+            let max_y = *transition_ys.iter().max().unwrap();
+            assert!(
+                max_y - min_y >= 2,
+                "{label}: expected tilted strip top edge to span >= 2px vertically (got min_y={min_y}, max_y={max_y})"
+            );
+            assert!(
+                aa_columns >= 1200,
+                "{label}: expected smooth analytical AA across most of the tilted top edge (got {aa_columns}/1960 columns)"
+            );
+            assert!(
+                max_aa_run >= 150,
+                "{label}: expected continuous run of AA blended pixels along the slope (got max_aa_run={max_aa_run})"
+            );
+            let filled_buckets = distinct_mid_buckets.iter().filter(|&&b| b).count();
+            assert!(
+                filled_buckets >= 5,
+                "{label}: expected smooth multi-level subpixel AA gradation across brightness bands (got {filled_buckets}/6)"
+            );
+        };
+
+        // Case 1: Slide 5000K Lightbox (fuji-velvia-50) + analog_feel = true
+        let mut slide_proj = WsheetProject::default();
+        slide_proj.film_stock_id = "fuji-velvia-50".into();
+        slide_proj.options.analog_feel = true;
+        slide_proj.options.show_header_metadata = false;
+        slide_proj.options.paper_texture = false;
+        let pm_slide =
+            render_contact_sheet_pixmap(&slide_proj, velvia, &ExportResolution::Web2400).unwrap();
+        assert_smooth_top_edge(&pm_slide, "Velvia 5000K Lightbox");
+
+        // Case 2: Matte Archival Paper + analog_feel = true
+        let mut matte_proj = WsheetProject::default();
+        matte_proj.film_stock_id = "kodak-portra-400".into();
+        matte_proj.options.surface = SheetSurface::MattePaper;
+        matte_proj.options.analog_feel = true;
+        matte_proj.options.show_header_metadata = false;
+        matte_proj.options.paper_texture = false;
+        let pm_matte =
+            render_contact_sheet_pixmap(&matte_proj, portra, &ExportResolution::Web2400).unwrap();
+        assert_smooth_top_edge(&pm_matte, "MattePaper Contact Sheet");
     }
 }

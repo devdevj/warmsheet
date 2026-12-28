@@ -5,6 +5,13 @@ All notable changes to **WarmSheet** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-28
+
+### Fixed
+
+- **`ANALOG FEEL` 기울어진 필름 스트립 Export 계단/도트(Aliasing) 현상 수정:** 미세 회전(`0.10°~0.28°`)된 필름 스트립 합성 시 `tiny-skia` Analytical Anti-Aliasing 경로(`PathBuilder::from_rect` + `anti_alias: true`)와 `FilterQuality::Bicubic` 패턴 셰이더를 적용하여 4개 외곽 경사면의 1px 단차(stair-stepping)를 제거하고 내부 스프로킷·프레임·리베이트 리샘플링 품질을 향상.
+- **회전 스트립 유리 밀착 및 절단 엣지 하이라이트 보정:** 회전 상태에서 상·하단 유리 밀착 하이라이트와 짧은(Truncated) 스트립 수직 절단 엣지 하이라이트를 안티앨리어싱 처리(`fill_rect_aa`, 두께·투명도 미세 보정)하여 완만한 경사에서의 1px 도트 점멸 현상을 제거.
+
 ## [0.2.1] - 2026-12-27
 
 ### Improved
