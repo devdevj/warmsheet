@@ -5,6 +5,13 @@ All notable changes to **WarmSheet** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2027-01-01
+
+### Added
+
+- **120 중형 세로 파노라마 `P27 (22×56mm · 7×4)` 포맷 지원:** 120 필름으로 27컷 세로 파노라마를 촬영하는 `120_p27` 포맷(기본 `7×4` 레이아웃, 퀵 프리셋 `27`·`28`컷, Warmscan API alias `p27`·`120_22x56` 및 카탈로그 연동)을 프리뷰, 고해상도 Export, WebGL 루뻬 전반에 추가.
+- **좁은 120 프레임(`frame_w < 34mm`) 2컷 스팬 상단 리베이트 렌더링:** `P27`의 22mm 폭에서도 필름명과 배치 번호가 겹치지 않도록 실제 120 필름 물리 인쇄 주기에 맞춰 2컷 단위 스팬(및 홀수 마지막 컷 단독 처리)으로 상단 리베이트를 렌더링하고 하단 `▸ 1`~`▸ 27` 마킹을 프리뷰와 Export 간 1:1 동기화.
+
 ## [0.2.2] - 2026-12-28
 
 ### Fixed
