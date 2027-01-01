@@ -46,7 +46,8 @@ export type FilmFormat =
   | "120_6x7"
   | "120_6x9"
   | "120_6x12"
-  | "120_6x17";
+  | "120_6x17"
+  | "120_p27";
 
 export type StripCutAnchor = "start" | "end";
 
@@ -794,6 +795,14 @@ export const FORMAT_META: Record<
     aspect: 168 / 56,
     layouts: [{ preset_id: "1x4", cols: 1, rows: 4, target_frame_count: null }],
     cutPresets: [4],
+  },
+  "120_p27": {
+    label: "120 · P27 (22×56)",
+    short: "P27",
+    is120: true,
+    aspect: 22 / 56,
+    layouts: [{ preset_id: "7x4", cols: 7, rows: 4, target_frame_count: null }],
+    cutPresets: [27, 28],
   },
 };
 

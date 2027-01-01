@@ -3940,80 +3940,225 @@ where
                     // Bottom (y: 58.75..61.50mm): centered ▸ N + inter-frame boundary ▸ ONLY
                     // (NO 35mm half-frame indices, NO DX barcodes, NO color patches!)
                     // ==============================================================
-                    let batch_str = format!("{}", 41 + frame_idx);
-                    let batch_size = (rebate_text_size * 0.88).max(2.6);
-                    let batch_w =
-                        measure_text_width(rebate_font, &batch_str, batch_size, idx_tracking_px);
-                    let batch_x = fx + frame_w - 2.2 * mm_to_px - batch_w;
-                    let batch_alpha = ((text_alpha as f32) * 0.82).round().clamp(1.0, 255.0) as u8;
-                    draw_glow_rebate_text(
-                        &mut strip_pm,
-                        rebate_font,
-                        &batch_str,
-                        batch_x,
-                        top_text_y,
-                        batch_size,
-                        txt_rgb,
-                        glow_rgb,
-                        glow_strength * 0.78,
-                        batch_alpha,
-                        idx_tracking_px,
-                        false,
-                    );
+                    let frame_w_mm_120 = MM120_FRAME_H * frame_aspect;
+                    if frame_w_mm_120 < 34.0 {
+                        // Narrow 120 vertical panoramic frames (e.g. P27 22×56mm):
+                        // render top rebate in 2-cut spans (starting on even `col`) to match physical 120 pitch.
+                        if col % 2 == 0 {
+                            let pair_idx = frame_idx / 2;
+                            let batch_str = format!("{}", 41 + pair_idx);
+                            let batch_size = (rebate_text_size * 0.88).max(2.6);
+                            let batch_w = measure_text_width(
+                                rebate_font,
+                                &batch_str,
+                                batch_size,
+                                idx_tracking_px,
+                            );
+                            let batch_alpha =
+                                ((text_alpha as f32) * 0.82).round().clamp(1.0, 255.0) as u8;
 
-                    if !effective_rebate_label.is_empty() {
-                        let base_label = effective_rebate_label.to_uppercase();
-                        let label_x = fx + frame_w * 0.14;
-                        let avail_w = (batch_x - 2.4 * mm_to_px - label_x).max(4.0 * mm_to_px);
-                        let label_size = rebate_text_size * label_size_mult;
-
-                        let top_label = if frame_idx % 2 == 1 && !preset.secondary_code.is_empty() {
-                            let sec_upper = preset.secondary_code.to_uppercase();
-                            if !base_label.contains(&sec_upper) {
-                                let combined = format!("{base_label}  {sec_upper}");
-                                let combined_w = measure_text_width(
+                            if col + 1 < row_cols {
+                                let span_w = frame_w * 2.0 + frame_gap;
+                                let batch_x = fx + span_w - 2.2 * mm_to_px - batch_w;
+                                draw_glow_rebate_text(
+                                    &mut strip_pm,
                                     rebate_font,
-                                    &combined,
-                                    label_size,
-                                    label_tracking_px,
+                                    &batch_str,
+                                    batch_x,
+                                    top_text_y,
+                                    batch_size,
+                                    txt_rgb,
+                                    glow_rgb,
+                                    glow_strength * 0.78,
+                                    batch_alpha,
+                                    idx_tracking_px,
+                                    false,
                                 );
-                                if combined_w <= avail_w {
-                                    combined
+
+                                if !effective_rebate_label.is_empty() {
+                                    let base_label = effective_rebate_label.to_uppercase();
+                                    let label_x = fx + frame_w * 0.14;
+                                    let avail_w =
+                                        (batch_x - 2.4 * mm_to_px - label_x).max(4.0 * mm_to_px);
+                                    let label_size = rebate_text_size * label_size_mult;
+
+                                    let top_label =
+                                        if pair_idx % 2 == 1 && !preset.secondary_code.is_empty() {
+                                            let sec_upper = preset.secondary_code.to_uppercase();
+                                            if !base_label.contains(&sec_upper) {
+                                                let combined = format!("{base_label}  {sec_upper}");
+                                                let combined_w = measure_text_width(
+                                                    rebate_font,
+                                                    &combined,
+                                                    label_size,
+                                                    label_tracking_px,
+                                                );
+                                                if combined_w <= avail_w {
+                                                    combined
+                                                } else {
+                                                    base_label
+                                                }
+                                            } else {
+                                                base_label
+                                            }
+                                        } else {
+                                            base_label
+                                        };
+
+                                    let raw_w = measure_text_width(
+                                        rebate_font,
+                                        &top_label,
+                                        label_size,
+                                        label_tracking_px,
+                                    );
+                                    let fit_ratio = if raw_w > avail_w && raw_w > 0.0 {
+                                        (avail_w / raw_w).clamp(0.70, 1.0)
+                                    } else {
+                                        1.0
+                                    };
+                                    draw_glow_rebate_text(
+                                        &mut strip_pm,
+                                        rebate_font,
+                                        &top_label,
+                                        label_x,
+                                        top_text_y,
+                                        label_size * fit_ratio,
+                                        txt_rgb,
+                                        glow_rgb,
+                                        glow_strength,
+                                        text_alpha,
+                                        label_tracking_px * fit_ratio,
+                                        bold_rebate,
+                                    );
+                                }
+                            } else if row_cols == 1 {
+                                // Single-cut narrow strip: draw film stock label fitted within 22mm frame width (omit batch #)
+                                if !effective_rebate_label.is_empty() {
+                                    let top_label = effective_rebate_label.to_uppercase();
+                                    let label_x = fx + frame_w * 0.10;
+                                    let avail_w = (frame_w * 0.80).max(4.0 * mm_to_px);
+                                    let label_size = rebate_text_size * label_size_mult;
+                                    let raw_w = measure_text_width(
+                                        rebate_font,
+                                        &top_label,
+                                        label_size,
+                                        label_tracking_px,
+                                    );
+                                    let fit_ratio = if raw_w > avail_w && raw_w > 0.0 {
+                                        (avail_w / raw_w).clamp(0.55, 1.0)
+                                    } else {
+                                        1.0
+                                    };
+                                    draw_glow_rebate_text(
+                                        &mut strip_pm,
+                                        rebate_font,
+                                        &top_label,
+                                        label_x,
+                                        top_text_y,
+                                        label_size * fit_ratio,
+                                        txt_rgb,
+                                        glow_rgb,
+                                        glow_strength,
+                                        text_alpha,
+                                        label_tracking_px * fit_ratio,
+                                        bold_rebate,
+                                    );
+                                }
+                            } else {
+                                // Odd trailing single cut on multi-cut strip: right-aligned batch number only
+                                let batch_x = fx + frame_w - 2.2 * mm_to_px - batch_w;
+                                draw_glow_rebate_text(
+                                    &mut strip_pm,
+                                    rebate_font,
+                                    &batch_str,
+                                    batch_x,
+                                    top_text_y,
+                                    batch_size,
+                                    txt_rgb,
+                                    glow_rgb,
+                                    glow_strength * 0.78,
+                                    batch_alpha,
+                                    idx_tracking_px,
+                                    false,
+                                );
+                            }
+                        }
+                    } else {
+                        let batch_str = format!("{}", 41 + frame_idx);
+                        let batch_size = (rebate_text_size * 0.88).max(2.6);
+                        let batch_w =
+                            measure_text_width(rebate_font, &batch_str, batch_size, idx_tracking_px);
+                        let batch_x = fx + frame_w - 2.2 * mm_to_px - batch_w;
+                        let batch_alpha = ((text_alpha as f32) * 0.82).round().clamp(1.0, 255.0) as u8;
+                        draw_glow_rebate_text(
+                            &mut strip_pm,
+                            rebate_font,
+                            &batch_str,
+                            batch_x,
+                            top_text_y,
+                            batch_size,
+                            txt_rgb,
+                            glow_rgb,
+                            glow_strength * 0.78,
+                            batch_alpha,
+                            idx_tracking_px,
+                            false,
+                        );
+
+                        if !effective_rebate_label.is_empty() {
+                            let base_label = effective_rebate_label.to_uppercase();
+                            let label_x = fx + frame_w * 0.14;
+                            let avail_w = (batch_x - 2.4 * mm_to_px - label_x).max(4.0 * mm_to_px);
+                            let label_size = rebate_text_size * label_size_mult;
+
+                            let top_label = if frame_idx % 2 == 1 && !preset.secondary_code.is_empty() {
+                                let sec_upper = preset.secondary_code.to_uppercase();
+                                if !base_label.contains(&sec_upper) {
+                                    let combined = format!("{base_label}  {sec_upper}");
+                                    let combined_w = measure_text_width(
+                                        rebate_font,
+                                        &combined,
+                                        label_size,
+                                        label_tracking_px,
+                                    );
+                                    if combined_w <= avail_w {
+                                        combined
+                                    } else {
+                                        base_label
+                                    }
                                 } else {
                                     base_label
                                 }
                             } else {
                                 base_label
-                            }
-                        } else {
-                            base_label
-                        };
+                            };
 
-                        let raw_w = measure_text_width(
-                            rebate_font,
-                            &top_label,
-                            label_size,
-                            label_tracking_px,
-                        );
-                        let fit_ratio = if raw_w > avail_w && raw_w > 0.0 {
-                            (avail_w / raw_w).clamp(0.70, 1.0)
-                        } else {
-                            1.0
-                        };
-                        draw_glow_rebate_text(
-                            &mut strip_pm,
-                            rebate_font,
-                            &top_label,
-                            label_x,
-                            top_text_y,
-                            label_size * fit_ratio,
-                            txt_rgb,
-                            glow_rgb,
-                            glow_strength,
-                            text_alpha,
-                            label_tracking_px * fit_ratio,
-                            bold_rebate,
-                        );
+                            let raw_w = measure_text_width(
+                                rebate_font,
+                                &top_label,
+                                label_size,
+                                label_tracking_px,
+                            );
+                            let fit_ratio = if raw_w > avail_w && raw_w > 0.0 {
+                                (avail_w / raw_w).clamp(0.70, 1.0)
+                            } else {
+                                1.0
+                            };
+                            draw_glow_rebate_text(
+                                &mut strip_pm,
+                                rebate_font,
+                                &top_label,
+                                label_x,
+                                top_text_y,
+                                label_size * fit_ratio,
+                                txt_rgb,
+                                glow_rgb,
+                                glow_strength,
+                                text_alpha,
+                                label_tracking_px * fit_ratio,
+                                bold_rebate,
+                            );
+                        }
                     }
 
                     // Bottom slim rebate: centered sleek triangle + frame number (`▸ 1`, `▸ 2`, `▸ 3`)
@@ -6644,5 +6789,156 @@ mod tests {
         let pm_matte =
             render_contact_sheet_pixmap(&matte_proj, portra, &ExportResolution::Web2400).unwrap();
         assert_smooth_top_edge(&pm_matte, "MattePaper Contact Sheet");
+    }
+
+    #[test]
+    fn format_120_p27_27_cuts_truncated_and_rebate_markings() {
+        use crate::model::FilmFormat;
+
+        let presets = builtin_presets();
+        let portra = presets
+            .iter()
+            .find(|p| p.id == "kodak-portra-400")
+            .expect("kodak-portra-400 preset must exist");
+
+        let make_p27_project = |count: usize, mode: StripRenderMode| {
+            let mut proj = WsheetProject::default();
+            proj.format = FilmFormat::Format120P27;
+            proj.layout = FilmFormat::Format120P27.default_layout();
+            proj.film_stock_id = portra.id.clone();
+            proj.options.strip_render_mode = mode;
+            proj.options.analog_feel = false;
+            proj.options.paper_texture = false;
+            proj.options.show_header_metadata = false;
+            for i in 0..count {
+                proj.frames.push(FrameItem {
+                    id: format!("p27-f-{}", i + 1),
+                    index: i,
+                    frame_number: format!("{}", i + 1),
+                    original_filename: format!("p27_{:02}.jpg", i + 1),
+                    source_rel_path: None,
+                    source_abs_path: None,
+                    cached_preview_path: None,
+                    cached_source_path: None,
+                    source_missing: false,
+                    is_live_ingested: false,
+                    width: 1100,
+                    height: 2800,
+                    crop: FrameCrop::default(),
+                    marker: FrameMarker::default(),
+                    shot_date: None,
+                    camera: None,
+                    lens: None,
+                });
+            }
+            proj.recompute_stats();
+            proj
+        };
+
+        // 1. Render 27-cut (7+7+7+6) & 10-cut truncated (7+3) sheets across Web2400/CatalogThumb and ContactPrint/FilmBase
+        for &cut_count in &[27usize, 10usize] {
+            for mode in [StripRenderMode::ContactPrint, StripRenderMode::FilmBase] {
+                let proj = make_p27_project(cut_count, mode);
+                let pm_web =
+                    render_contact_sheet_pixmap(&proj, portra, &ExportResolution::Web2400).unwrap();
+                assert_eq!((pm_web.width(), pm_web.height()), (2400, 3000));
+                let pm_thumb =
+                    render_contact_sheet_pixmap(&proj, portra, &ExportResolution::CatalogThumb)
+                        .unwrap();
+                assert_eq!((pm_thumb.width(), pm_thumb.height()), (600, 750));
+            }
+        }
+
+        // 2. Verify single-row 7-cut P27 strip top 2-cut-span rebate markings & bottom ▸ 1..▸ 7 markings
+        let proj7 = make_p27_project(7, StripRenderMode::ContactPrint);
+        let pm = render_contact_sheet_pixmap(&proj7, portra, &ExportResolution::Web2400).unwrap();
+
+        // Compute exact Web2400 7-cut 1-row P27 physical geometry (no header, no cut markings)
+        let frame_w_mm = MM120_FRAME_H * FilmFormat::Format120P27.frame_aspect_ratio(); // 22.0mm
+        let strip_w_mm = MM120_SIDE_PAD * 2.0 + 7.0 * frame_w_mm + 6.0 * MM120_FRAME_GAP; // 182.0mm
+        let mm_scale = (2400.0 - 240.0) / strip_w_mm;
+        let strip_h = MM120_STRIP_H * mm_scale;
+        let strip_x = 120.0_f32;
+        let strip_y = 110.0 + (2804.0 - strip_h) * 0.35;
+        let frame_w = frame_w_mm * mm_scale;
+        let frame_gap = MM120_FRAME_GAP * mm_scale;
+        let side_pad = MM120_SIDE_PAD * mm_scale;
+
+        let count_bright_pixels = |x0: f32, x1: f32, y0: f32, y1: f32| -> usize {
+            let ix0 = (x0.floor().max(0.0) as u32).min(pm.width() - 1);
+            let ix1 = (x1.ceil().max(0.0) as u32).min(pm.width());
+            let iy0 = (y0.floor().max(0.0) as u32).min(pm.height() - 1);
+            let iy1 = (y1.ceil().max(0.0) as u32).min(pm.height());
+            let mut hits = 0usize;
+            for y in iy0..iy1 {
+                for x in ix0..ix1 {
+                    let px = pm.pixel(x, y).unwrap();
+                    let luma = (px.red() as u32 * 299 + px.green() as u32 * 587 + px.blue() as u32 * 114) / 1000;
+                    if luma > 48 {
+                        hits += 1;
+                    }
+                }
+            }
+            hits
+        };
+
+        // Top rebate (y: 0.3..2.5mm): 3 pairs (cols 0-1, 2-3, 4-5) each have label + batch #, and col 6 has right-aligned batch #
+        let top_y0 = strip_y + 0.3 * mm_scale;
+        let top_y1 = strip_y + 2.5 * mm_scale;
+        for pair_col in [0usize, 2, 4] {
+            let fx = strip_x + side_pad + pair_col as f32 * (frame_w + frame_gap);
+            let span_w = frame_w * 2.0 + frame_gap;
+            let label_hits = count_bright_pixels(
+                fx + frame_w * 0.10,
+                fx + span_w * 0.72,
+                top_y0,
+                top_y1,
+            );
+            let batch_hits = count_bright_pixels(
+                fx + span_w - 8.0 * mm_scale,
+                fx + span_w - 1.0 * mm_scale,
+                top_y0,
+                top_y1,
+            );
+            assert!(
+                label_hits >= 30,
+                "Expected P27 top rebate film label on 2-cut span starting at col={pair_col} (got {label_hits})"
+            );
+            assert!(
+                batch_hits >= 8,
+                "Expected P27 top rebate batch # on 2-cut span starting at col={pair_col} (got {batch_hits})"
+            );
+        }
+        // 7th odd cut (col = 6): right-aligned batch # only (left side stays clean, right side has batch # 44)
+        let fx6 = strip_x + side_pad + 6.0 * (frame_w + frame_gap);
+        let col6_batch_hits = count_bright_pixels(
+            fx6 + frame_w - 8.0 * mm_scale,
+            fx6 + frame_w - 1.0 * mm_scale,
+            top_y0,
+            top_y1,
+        );
+        assert!(
+            col6_batch_hits >= 8,
+            "Expected P27 7th cut top rebate right-aligned batch # (got {col6_batch_hits})"
+        );
+
+        // Bottom rebate (y: 59.0..61.3mm): all 7 cuts (▸ 1 .. ▸ 7) must render bright markings centered under each frame
+        let bot_y0 = strip_y + 59.0 * mm_scale;
+        let bot_y1 = strip_y + 61.3 * mm_scale;
+        for col in 0..7usize {
+            let fx = strip_x + side_pad + col as f32 * (frame_w + frame_gap);
+            let cx = fx + frame_w * 0.5;
+            let hits = count_bright_pixels(
+                cx - 4.5 * mm_scale,
+                cx + 4.5 * mm_scale,
+                bot_y0,
+                bot_y1,
+            );
+            assert!(
+                hits >= 10,
+                "Expected P27 bottom rebate '▸ {}' marking under col={col} (got {hits})",
+                col + 1
+            );
+        }
     }
 }

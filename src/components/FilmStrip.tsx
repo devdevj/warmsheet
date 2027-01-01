@@ -1499,6 +1499,123 @@ export const FilmStrip: React.FC<FilmStripProps> = ({
               {Array.from({ length: rowCols }, (_, col) => {
                 const frameIdx = startSlotIndex + col;
                 const fx = geom.sidePad + col * geom.pitch;
+
+                // Narrow 120 vertical panoramic frames (e.g. P27 22×56mm, frameW < 34mm):
+                // span top rebate markings across 2-cut pairs so film name & batch number never collide.
+                if (geom.frameW < 34.0) {
+                  if (col % 2 !== 0) return null;
+                  const pairIdx = Math.floor(frameIdx / 2);
+                  const batchNum = String(41 + pairIdx);
+
+                  if (col + 1 < rowCols) {
+                    const spanW = geom.frameW * 2 + geom.frameGap;
+                    const batchRightX = fx + spanW - 2.2;
+                    const batchW = estimateTextWidthMm(
+                      batchNum,
+                      1.18,
+                      rebateTypography.spacingRatio,
+                    );
+                    const labelX = fx + geom.frameW * 0.14;
+                    const maxLabelW = Math.max(8.0, batchRightX - batchW - 3.0 - labelX);
+
+                    let topLabel = effectiveLabel;
+                    if (
+                      topLabel &&
+                      pairIdx % 2 === 1 &&
+                      effectiveSecondaryCode &&
+                      !topLabel.includes(effectiveSecondaryCode)
+                    ) {
+                      const candidate = `${topLabel}  ${effectiveSecondaryCode}`;
+                      const candidateW = estimateTextWidthMm(
+                        candidate,
+                        MM120_TEXT_SIZE,
+                        rebateTypography.spacingRatio,
+                      );
+                      if (candidateW <= maxLabelW) {
+                        topLabel = candidate;
+                      }
+                    }
+
+                    const estLabelW = estimateTextWidthMm(
+                      topLabel,
+                      MM120_TEXT_SIZE,
+                      rebateTypography.spacingRatio,
+                    );
+                    const labelFontSize =
+                      estLabelW > maxLabelW && estLabelW > 0
+                        ? Math.max(0.95, MM120_TEXT_SIZE * (maxLabelW / estLabelW))
+                        : MM120_TEXT_SIZE;
+
+                    return (
+                      <g key={`top120-${col}`}>
+                        {topLabel && (
+                          <text
+                            x={labelX}
+                            y={MM120_TOP_TEXT_Y}
+                            fontSize={labelFontSize}
+                            textAnchor="start"
+                          >
+                            {topLabel}
+                          </text>
+                        )}
+                        <text
+                          x={batchRightX}
+                          y={MM120_TOP_TEXT_Y}
+                          fontSize={1.18}
+                          fillOpacity={palette.textOpacity * 0.78}
+                          textAnchor="end"
+                        >
+                          {batchNum}
+                        </text>
+                      </g>
+                    );
+                  }
+
+                  // Odd trailing single cut (col === rowCols - 1 && col % 2 === 0)
+                  if (rowCols === 1) {
+                    const labelX = fx + geom.frameW * 0.10;
+                    const maxLabelW = Math.max(6.0, geom.frameW * 0.80);
+                    const estLabelW = estimateTextWidthMm(
+                      effectiveLabel,
+                      MM120_TEXT_SIZE,
+                      rebateTypography.spacingRatio,
+                    );
+                    const labelFontSize =
+                      estLabelW > maxLabelW && estLabelW > 0
+                        ? Math.max(0.85, MM120_TEXT_SIZE * (maxLabelW / estLabelW))
+                        : MM120_TEXT_SIZE;
+                    return (
+                      <g key={`top120-${col}`}>
+                        {effectiveLabel && (
+                          <text
+                            x={labelX}
+                            y={MM120_TOP_TEXT_Y}
+                            fontSize={labelFontSize}
+                            textAnchor="start"
+                          >
+                            {effectiveLabel}
+                          </text>
+                        )}
+                      </g>
+                    );
+                  }
+
+                  const batchRightX = fx + geom.frameW - 2.2;
+                  return (
+                    <g key={`top120-${col}`}>
+                      <text
+                        x={batchRightX}
+                        y={MM120_TOP_TEXT_Y}
+                        fontSize={1.18}
+                        fillOpacity={palette.textOpacity * 0.78}
+                        textAnchor="end"
+                      >
+                        {batchNum}
+                      </text>
+                    </g>
+                  );
+                }
+
                 const batchNum = String(41 + frameIdx);
                 const batchRightX = fx + geom.frameW - 2.2;
                 const batchW = estimateTextWidthMm(

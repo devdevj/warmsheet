@@ -770,6 +770,7 @@ fn format_to_code(fmt: &FilmFormat) -> &'static str {
         FilmFormat::Format120_6x9 => "120_6x9",
         FilmFormat::Format120_6x12 => "120_6x12",
         FilmFormat::Format120_6x17 => "120_6x17",
+        FilmFormat::Format120P27 => "120_p27",
     }
 }
 

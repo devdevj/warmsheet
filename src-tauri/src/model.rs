@@ -24,6 +24,8 @@ pub enum FilmFormat {
     Format120_6x12,
     #[serde(rename = "120_6x17")]
     Format120_6x17,
+    #[serde(rename = "120_p27", alias = "p27", alias = "120_22x56")]
+    Format120P27,
 }
 
 impl FilmFormat {
@@ -46,6 +48,7 @@ impl FilmFormat {
             FilmFormat::Format120_6x9 => 84.0 / 56.0,
             FilmFormat::Format120_6x12 => 112.0 / 56.0,
             FilmFormat::Format120_6x17 => 168.0 / 56.0,
+            FilmFormat::Format120P27 => 22.0 / 56.0,
         }
     }
 
@@ -103,6 +106,13 @@ impl FilmFormat {
             FilmFormat::Format120_6x17 => SheetLayout {
                 preset_id: "1x4".to_string(),
                 cols: 1,
+                rows: 4,
+                target_frame_count: None,
+                cut_anchor: StripCutAnchor::Start,
+            },
+            FilmFormat::Format120P27 => SheetLayout {
+                preset_id: "7x4".to_string(),
+                cols: 7,
                 rows: 4,
                 target_frame_count: None,
                 cut_anchor: StripCutAnchor::Start,
@@ -1445,5 +1455,58 @@ mod tests {
                 frame_id: proj.frames[1].id.clone()
             }
         );
+    }
+
+    #[test]
+    fn format_120_p27_serde_aliases_and_27_cut_start_end_layouts() {
+        // Serialization & Warmscan alias deserialization
+        let json = serde_json::to_string(&FilmFormat::Format120P27).unwrap();
+        assert_eq!(json, "\"120_p27\"");
+        assert_eq!(
+            serde_json::from_str::<FilmFormat>("\"120_p27\"").unwrap(),
+            FilmFormat::Format120P27
+        );
+        assert_eq!(
+            serde_json::from_str::<FilmFormat>("\"p27\"").unwrap(),
+            FilmFormat::Format120P27
+        );
+        assert_eq!(
+            serde_json::from_str::<FilmFormat>("\"120_22x56\"").unwrap(),
+            FilmFormat::Format120P27
+        );
+
+        assert!(FilmFormat::Format120P27.is_120());
+        assert!(!FilmFormat::Format120P27.is_xpan());
+        assert!((FilmFormat::Format120P27.frame_aspect_ratio() - (22.0 / 56.0)).abs() < 1e-6);
+
+        // Default 7x4 AUTO layout with 27 cuts (Start: 7+7+7+6)
+        let start_layout = FilmFormat::Format120P27.default_layout();
+        assert_eq!(start_layout.preset_id, "7x4");
+        assert_eq!(start_layout.cols, 7);
+        assert_eq!(start_layout.rows, 4);
+        assert_eq!(start_layout.target_frame_count, None);
+        assert_eq!(start_layout.cut_anchor, StripCutAnchor::Start);
+        assert_eq!(start_layout.effective_slot_count(27), 27);
+        assert_eq!(start_layout.total_rows_for(27), 4);
+        assert_eq!(start_layout.row_range_for(0, 27), (0, 7));
+        assert_eq!(start_layout.row_range_for(1, 27), (7, 7));
+        assert_eq!(start_layout.row_range_for(2, 27), (14, 7));
+        assert_eq!(start_layout.row_range_for(3, 27), (21, 6));
+        for r in 0..4 {
+            assert!(!start_layout.row_align_right_for(r, 27));
+        }
+
+        // End anchor with 27 cuts (End: 6+7+7+7, Row 0 right-aligned)
+        let mut end_layout = start_layout;
+        end_layout.cut_anchor = StripCutAnchor::End;
+        assert_eq!(end_layout.total_rows_for(27), 4);
+        assert_eq!(end_layout.row_range_for(0, 27), (0, 6));
+        assert_eq!(end_layout.row_range_for(1, 27), (6, 7));
+        assert_eq!(end_layout.row_range_for(2, 27), (13, 7));
+        assert_eq!(end_layout.row_range_for(3, 27), (20, 7));
+        assert!(end_layout.row_align_right_for(0, 27));
+        assert!(!end_layout.row_align_right_for(1, 27));
+        assert!(!end_layout.row_align_right_for(2, 27));
+        assert!(!end_layout.row_align_right_for(3, 27));
     }
 }
