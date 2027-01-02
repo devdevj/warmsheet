@@ -43,7 +43,7 @@ export const ManualModal: React.FC<ManualModalProps> = ({ open, onClose }) => {
           <div className="manual-modal-title">
             <BookOpen size={13} className="manual-modal-icon" />
             <span>WARMSHEET MANUAL</span>
-            <span className="manual-modal-tag">OFFLINE GUIDE · v0.2.3</span>
+            <span className="manual-modal-tag">OFFLINE GUIDE · v0.2.4</span>
           </div>
           <button
             type="button"

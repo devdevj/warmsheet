@@ -1,6 +1,6 @@
 [package]
 name = "warmsheet"
-version = "0.2.3"
+version = "0.2.4"
 description = "WarmSheet — Standalone Analog Contact Sheet Studio"
 authors = ["WarmSheet Studio"]
 edition = "2021"

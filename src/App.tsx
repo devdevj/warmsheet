@@ -436,7 +436,7 @@ export function App() {
   const [receiverStatus, setReceiverStatus] = useState<ReceiverStatus>({
     listening: false,
     endpoint: "http://127.0.0.1:47891",
-    version: "0.2.3",
+    version: "0.2.4",
   });
   const [exporting, setExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState<ExportProgressEvent | null>(null);
@@ -772,7 +772,7 @@ export function App() {
         const status = await getReceiverStatus().catch(() => ({
           listening: false,
           endpoint: "http://127.0.0.1:47891",
-          version: "0.2.3",
+          version: "0.2.4",
         }));
         if (cancelled) return;
         setReceiverStatus(status);

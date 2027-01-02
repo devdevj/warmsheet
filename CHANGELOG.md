@@ -5,6 +5,13 @@ All notable changes to **WarmSheet** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.4] - 2027-01-02
+
+### Added
+
+- **120 중형 파노라마 `P27 CCW (56×22mm · 7×4)` 네이티브 세로 스트립 포맷 지원:** 가로 파노라마(`56×22mm`)로 90° 반시계방향 회전 스캔한 P27 롤을 정방향으로 검수·출력할 수 있는 `120_p27_ccw` 포맷(Warmscan API alias `p27_ccw`·`120_56x22`, 카탈로그 및 인스펙터 연동)을 추가. 4개 세로 120 스트립이 좌→우로 배치되고 각 스트립 내부에 7컷이 아래→위(`#1` 좌하단 → `#27/#28` 우상단)로 쌓이는 네이티브 세로 레이아웃으로 구현하여 CROP 팬/줌, WebGL 루뻬, 그리스 펜슬(`○`/`✕`), 프레임 메모, 우클릭 메뉴가 정방향 화면 좌표계 그대로 동작.
+- **세로 스트립 전용 120 리베이트·번 블리드·커팅 정렬·마킹 1:1 Export 동기화:** 좌측(2컷 스팬 필름명·배치번호) 및 우측(`▴ 1`~`▴ 27`·사이 삼각형) 90° CCW 리베이트 무손실 회전 렌더링, `START`(마지막 짧은 스트립 하단 정렬) / `END`(첫 짧은 스트립 상단 정렬) 스트립 앵커, 하단 리더·상단 테일 자동 감지 및 세로 광학 번 블리드, 프레임 사이 수평 분할선(`split`) 및 좌측 틱(`tick`) 마킹, `ANALOG FEEL` Analytical AA 기울기 합성을 프리뷰와 Rust PNG/JPEG/PDF 익스포터 간 1:1 일치화.
+
 ## [0.2.3] - 2027-01-01
 
 ### Added

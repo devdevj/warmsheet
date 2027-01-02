@@ -2,7 +2,7 @@
 
 > **WarmSheet — Standalone Analog Contact Sheet Studio**
 
-[![Version](https://img.shields.io/badge/version-0.2.3-c88a4b?style=flat-square)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.2.4-c88a4b?style=flat-square)](./CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-2a2a2e?style=flat-square)](#개발--빌드-방법)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white)](https://v2.tauri.app/)
 [![Rust](https://img.shields.io/badge/Rust-stable-ce422b?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
@@ -29,7 +29,7 @@
 ## 주요 기능 (Key Features)
 
 ### Authentic Film Rendering & 43 Built-in Presets
-- **실물 물리 비율 규격:** ISO 1007 135 포맷(35mm `36×24mm` 및 XPan `65×24mm`)과 ISO 732 120 중형 포맷(`6×4.5`, `6×6`, `6×7`, `6×9`, `6×12`, `6×17`, 세로 파노라마 `P27 22×56mm`)의 프레임·퍼포레이션·래빗 간격을 실물 치수 비율로 재현합니다.
+- **실물 물리 비율 규격:** ISO 1007 135 포맷(35mm `36×24mm` 및 XPan `65×24mm`)과 ISO 732 120 중형 포맷(`6×4.5`, `6×6`, `6×7`, `6×9`, `6×12`, `6×17`, 파노라마 `P27 22×56mm` 및 90° CCW 네이티브 세로 스트립 `P27 CCW 56×22mm`)의 프레임·퍼포레이션·래빗 간격을 실물 치수 비율로 재현합니다.
 - **정밀 필름 엣지 마킹:** 2트랙 콤(Comb) DX 바코드, 시네마 Keykode, 프레임 번호 및 스톡 레터링을 정교하게 렌더링합니다.
 - **43종 내장 필름 프리셋 + 커스텀 JSON:** Kodak, Fujifilm, Ilford, Cinestill, Fomapan 등 43종 내장 프리셋을 제공하며 사용자 정의 JSON 프리셋을 추가할 수 있습니다.
 - **스마트 스트립 레이아웃 & 뒤쪽부터 필름 스트립 커팅 (`Strip Cut Anchor: START / END` · 첫 줄 우측 정렬):** 스캔 수량에 맞춘 `AUTO` 컷 수 자동 계산과 끊긴(Truncated) 스트립 렌더링을 지원하며, `END` 모드를 선택하면 뒤쪽부터 6컷·5컷 단위로 커팅하고 남은 첫 줄 스트립을 우측 끝선에 자동 정렬합니다(프리뷰 & 고해상도 내보내기 1:1 일치).
