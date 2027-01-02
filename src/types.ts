@@ -47,7 +47,8 @@ export type FilmFormat =
   | "120_6x9"
   | "120_6x12"
   | "120_6x17"
-  | "120_p27";
+  | "120_p27"
+  | "120_p27_ccw";
 
 export type StripCutAnchor = "start" | "end";
 
@@ -720,6 +721,7 @@ export const FORMAT_META: Record<
     label: string;
     short: string;
     is120: boolean;
+    isVerticalStrip?: boolean;
     aspect: number;
     layouts: SheetLayout[];
     cutPresets: number[];
@@ -804,7 +806,20 @@ export const FORMAT_META: Record<
     layouts: [{ preset_id: "7x4", cols: 7, rows: 4, target_frame_count: null }],
     cutPresets: [27, 28],
   },
+  "120_p27_ccw": {
+    label: "120 · P27 CCW (56×22)",
+    short: "P27 CCW",
+    is120: true,
+    isVerticalStrip: true,
+    aspect: 56 / 22,
+    layouts: [{ preset_id: "7x4", cols: 7, rows: 4, target_frame_count: null }],
+    cutPresets: [27, 28],
+  },
 };
+
+export function isVerticalStripFormat(format: FilmFormat): boolean {
+  return Boolean(FORMAT_META[format]?.isVerticalStrip);
+}
 
 export function hash32(x: number): number {
   let n = x | 0;

@@ -70,6 +70,7 @@ import {
   formatLocalIsoDate,
   getRollMetadataDefaults,
   isImeComposing,
+  isVerticalStripFormat,
   normalizeFrameMetaAgainstDefaults,
   rowAlignRightForLayout,
   rowRangeForLayout,
@@ -1145,6 +1146,7 @@ export function App() {
   );
 
   const totalStrips = totalRowsForLayout(project.layout, project.frames.length);
+  const isVerticalStrips = isVerticalStripFormat(project.format);
   const computedCutMarkings = useMemo(() => computeCutMarkings(project), [project]);
   const hasSplitMarkings = computedCutMarkings.length > 0;
   const loupeLayoutKey = `${viewMode}:${activeStripIndex}:${project.layout.cut_anchor ?? "start"}:${project.layout.target_frame_count ?? "auto"}:${project.options.analog_feel}:${project.options.show_header_metadata}:${hasSplitMarkings}`;
@@ -2884,7 +2886,11 @@ export function App() {
               </div>
             )}
 
-            <div className={`sheet-strips-stack ${hasSplitMarkings ? "has-split-markings" : ""}`}>
+            <div
+              className={`sheet-strips-stack ${hasSplitMarkings ? "has-split-markings" : ""} ${
+                isVerticalStrips ? "is-vertical-strips" : ""
+              } ${isVerticalStrips && viewMode === "strip" ? "is-single-strip" : ""}`}
+            >
               {visibleStripIndices.map((rowIdx) => {
                 const maxCols = project.layout.cols;
                 const [startSlotIndex, rowCols] = rowRangeForLayout(
@@ -2914,6 +2920,7 @@ export function App() {
                     rowIndex={rowIdx}
                     startSlotIndex={startSlotIndex}
                     alignRight={alignRight}
+                    isVerticalStrips={isVerticalStrips}
                     maxCols={maxCols}
                     rowCols={rowCols}
                     format={project.format}

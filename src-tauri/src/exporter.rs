@@ -157,7 +157,15 @@ pub struct RollBurnDetection {
     pub tail_ratio: f32,
 }
 
-fn detect_edge_burn_core<F>(w: u32, h: u32, from_left: bool, pixel_rgb: F) -> f32
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BurnEdge {
+    Left,
+    Right,
+    Bottom,
+    Top,
+}
+
+fn detect_edge_burn_core<F>(w: u32, h: u32, edge: BurnEdge, pixel_rgb: F) -> f32
 where
     F: Fn(u32, u32) -> (f32, f32, f32),
 {
@@ -165,83 +173,158 @@ where
         return 0.0;
     }
 
-    let y_start = ((h as f32 * 0.20).floor() as u32).min(h.saturating_sub(1));
-    let y_end = ((h as f32 * 0.80).ceil() as u32).max(y_start + 1).min(h);
-    let sample_rows = (y_end - y_start) as f64;
-    if sample_rows <= 0.0 {
-        return 0.0;
-    }
-
-    let is_burned_col = |x: u32| -> bool {
-        let mut burned_pixels = 0u32;
-        let mut sum_chroma = 0.0f64;
-        let mut sum_luma = 0.0f64;
-        let mut sum_luma_sq = 0.0f64;
-
-        for y in y_start..y_end {
-            let (r, g, b) = pixel_rgb(x, y);
-            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
-            let chroma = r.max(g).max(b) - r.min(g).min(b);
-            if luma > 235.0 && chroma <= 32.0 {
-                burned_pixels += 1;
+    match edge {
+        BurnEdge::Left | BurnEdge::Right => {
+            let y_start = ((h as f32 * 0.20).floor() as u32).min(h.saturating_sub(1));
+            let y_end = ((h as f32 * 0.80).ceil() as u32).max(y_start + 1).min(h);
+            let sample_rows = (y_end - y_start) as f64;
+            if sample_rows <= 0.0 {
+                return 0.0;
             }
-            sum_chroma += chroma as f64;
-            sum_luma += luma as f64;
-            sum_luma_sq += (luma as f64) * (luma as f64);
-        }
 
-        let burned_frac = burned_pixels as f64 / sample_rows;
-        let avg_chroma = sum_chroma / sample_rows;
-        let mean_luma = sum_luma / sample_rows;
-        let variance = (sum_luma_sq / sample_rows - mean_luma * mean_luma).max(0.0);
-        let luma_std = variance.sqrt();
+            let is_burned_col = |x: u32| -> bool {
+                let mut burned_pixels = 0u32;
+                let mut sum_chroma = 0.0f64;
+                let mut sum_luma = 0.0f64;
+                let mut sum_luma_sq = 0.0f64;
 
-        burned_frac >= 0.75 && avg_chroma <= 26.0 && luma_std <= 28.0
-    };
+                for y in y_start..y_end {
+                    let (r, g, b) = pixel_rgb(x, y);
+                    let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+                    let chroma = r.max(g).max(b) - r.min(g).min(b);
+                    if luma > 235.0 && chroma <= 32.0 {
+                        burned_pixels += 1;
+                    }
+                    sum_chroma += chroma as f64;
+                    sum_luma += luma as f64;
+                    sum_luma_sq += (luma as f64) * (luma as f64);
+                }
 
-    let mut burned_cols = 0u32;
-    if from_left {
-        for x in 0..w {
-            if is_burned_col(x) {
-                burned_cols += 1;
+                let burned_frac = burned_pixels as f64 / sample_rows;
+                let avg_chroma = sum_chroma / sample_rows;
+                let mean_luma = sum_luma / sample_rows;
+                let variance = (sum_luma_sq / sample_rows - mean_luma * mean_luma).max(0.0);
+                let luma_std = variance.sqrt();
+
+                burned_frac >= 0.75 && avg_chroma <= 26.0 && luma_std <= 28.0
+            };
+
+            let mut burned_cols = 0u32;
+            if matches!(edge, BurnEdge::Left) {
+                for x in 0..w {
+                    if is_burned_col(x) {
+                        burned_cols += 1;
+                    } else {
+                        break;
+                    }
+                }
             } else {
-                break;
+                for x in (0..w).rev() {
+                    if is_burned_col(x) {
+                        burned_cols += 1;
+                    } else {
+                        break;
+                    }
+                }
             }
-        }
-    } else {
-        for x in (0..w).rev() {
-            if is_burned_col(x) {
-                burned_cols += 1;
-            } else {
-                break;
-            }
-        }
-    }
 
-    let burn_ratio = burned_cols as f32 / w as f32;
-    if !(0.05..=0.95).contains(&burn_ratio) {
-        0.0
-    } else {
-        burn_ratio
+            let burn_ratio = burned_cols as f32 / w as f32;
+            if !(0.05..=0.95).contains(&burn_ratio) {
+                0.0
+            } else {
+                burn_ratio
+            }
+        }
+        BurnEdge::Bottom | BurnEdge::Top => {
+            let x_start = ((w as f32 * 0.10).floor() as u32).min(w.saturating_sub(1));
+            let x_end = ((w as f32 * 0.90).ceil() as u32).max(x_start + 1).min(w);
+            let sample_cols = (x_end - x_start) as f64;
+            if sample_cols <= 0.0 {
+                return 0.0;
+            }
+
+            let is_burned_row = |y: u32| -> bool {
+                let mut burned_pixels = 0u32;
+                let mut sum_chroma = 0.0f64;
+                let mut sum_luma = 0.0f64;
+                let mut sum_luma_sq = 0.0f64;
+
+                for x in x_start..x_end {
+                    let (r, g, b) = pixel_rgb(x, y);
+                    let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+                    let chroma = r.max(g).max(b) - r.min(g).min(b);
+                    if luma > 235.0 && chroma <= 32.0 {
+                        burned_pixels += 1;
+                    }
+                    sum_chroma += chroma as f64;
+                    sum_luma += luma as f64;
+                    sum_luma_sq += (luma as f64) * (luma as f64);
+                }
+
+                let burned_frac = burned_pixels as f64 / sample_cols;
+                let avg_chroma = sum_chroma / sample_cols;
+                let mean_luma = sum_luma / sample_cols;
+                let variance = (sum_luma_sq / sample_cols - mean_luma * mean_luma).max(0.0);
+                let luma_std = variance.sqrt();
+
+                burned_frac >= 0.75 && avg_chroma <= 26.0 && luma_std <= 28.0
+            };
+
+            let mut burned_rows = 0u32;
+            if matches!(edge, BurnEdge::Bottom) {
+                for y in (0..h).rev() {
+                    if is_burned_row(y) {
+                        burned_rows += 1;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                for y in 0..h {
+                    if is_burned_row(y) {
+                        burned_rows += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            let burn_ratio = burned_rows as f32 / h as f32;
+            if !(0.05..=0.95).contains(&burn_ratio) {
+                0.0
+            } else {
+                burn_ratio.min(0.85)
+            }
+        }
     }
 }
 
-/// Smart edge-burn detector operating directly on an `RgbImage`.
-pub fn detect_edge_burn_from_rgb(rgb: &RgbImage, from_left: bool) -> f32 {
+fn detect_edge_burn_from_rgb_edge(rgb: &RgbImage, edge: BurnEdge) -> f32 {
     let (w, h) = rgb.dimensions();
-    detect_edge_burn_core(w, h, from_left, |x, y| {
+    detect_edge_burn_core(w, h, edge, |x, y| {
         let p = rgb.get_pixel(x, y);
         (p[0] as f32, p[1] as f32, p[2] as f32)
     })
 }
 
-/// Smart edge-burn detector operating directly on a `tiny_skia::Pixmap`.
-pub fn detect_edge_burn_from_pixmap(pm: &Pixmap, from_left: bool) -> f32 {
+/// Smart edge-burn detector operating directly on an `RgbImage`.
+pub fn detect_edge_burn_from_rgb(rgb: &RgbImage, from_left: bool) -> f32 {
+    detect_edge_burn_from_rgb_edge(
+        rgb,
+        if from_left {
+            BurnEdge::Left
+        } else {
+            BurnEdge::Right
+        },
+    )
+}
+
+fn detect_edge_burn_from_pixmap_edge(pm: &Pixmap, edge: BurnEdge) -> f32 {
     let w = pm.width();
     let h = pm.height();
     let pixels = pm.pixels();
     let stride = w as usize;
-    detect_edge_burn_core(w, h, from_left, |x, y| {
+    detect_edge_burn_core(w, h, edge, |x, y| {
         let p = pixels[y as usize * stride + x as usize];
         let a = p.alpha();
         if a == 255 {
@@ -259,9 +342,21 @@ pub fn detect_edge_burn_from_pixmap(pm: &Pixmap, from_left: bool) -> f32 {
     })
 }
 
+/// Smart edge-burn detector operating directly on a `tiny_skia::Pixmap`.
+pub fn detect_edge_burn_from_pixmap(pm: &Pixmap, from_left: bool) -> f32 {
+    detect_edge_burn_from_pixmap_edge(
+        pm,
+        if from_left {
+            BurnEdge::Left
+        } else {
+            BurnEdge::Right
+        },
+    )
+}
+
 /// Downsamples high-resolution export frame pixmaps to at most 180px width before edge-burn
 /// detection so thin outer 1-2px scanner mask borders match `detect_roll_burn_bleed` 1:1.
-fn detect_edge_burn_for_export_pixmap(pm: &Pixmap, from_left: bool) -> f32 {
+fn detect_edge_burn_for_export_pixmap_edge(pm: &Pixmap, edge: BurnEdge) -> f32 {
     const MAX_DETECT_W: u32 = 180;
     let w = pm.width();
     let h = pm.height();
@@ -269,22 +364,28 @@ fn detect_edge_burn_for_export_pixmap(pm: &Pixmap, from_left: bool) -> f32 {
         return 0.0;
     }
     if w <= MAX_DETECT_W {
-        return detect_edge_burn_from_pixmap(pm, from_left);
+        return detect_edge_burn_from_pixmap_edge(pm, edge);
     }
     let target_w = MAX_DETECT_W;
     let target_h = ((h as f32 * (target_w as f32 / w as f32)).round() as u32).max(1);
     let rgb = pixmap_to_rgb_image(pm);
     let downsampled = image::imageops::resize(&rgb, target_w, target_h, FilterType::Triangle);
-    detect_edge_burn_from_rgb(&downsampled, from_left)
+    detect_edge_burn_from_rgb_edge(&downsampled, edge)
 }
 
-/// Detects leader (first frame, left edge) and tail (last frame, right edge) burn ratios
+/// Detects leader (first frame, left/bottom edge) and tail (last frame, right/top edge) burn ratios
 /// using lightweight cropped previews matching each frame's current crop & format aspect ratio.
 pub fn detect_roll_burn_bleed(project: &WsheetProject) -> RollBurnDetection {
     let total = project.frames.len();
     if total == 0 {
         return RollBurnDetection::default();
     }
+
+    let (leader_edge, tail_edge) = if project.format.is_vertical_strip() {
+        (BurnEdge::Bottom, BurnEdge::Top)
+    } else {
+        (BurnEdge::Left, BurnEdge::Right)
+    };
 
     let proj_path = project.project_path.as_deref().map(Path::new);
     let aspect = project.format.frame_aspect_ratio().max(0.2);
@@ -312,8 +413,8 @@ pub fn detect_roll_burn_bleed(project: &WsheetProject) -> RollBurnDetection {
     if total == 1 {
         if let Some(pm) = decode_frame_cropped(&project.frames[0]) {
             return RollBurnDetection {
-                leader_ratio: detect_edge_burn_from_pixmap(&pm, true),
-                tail_ratio: detect_edge_burn_from_pixmap(&pm, false),
+                leader_ratio: detect_edge_burn_from_pixmap_edge(&pm, leader_edge),
+                tail_ratio: detect_edge_burn_from_pixmap_edge(&pm, tail_edge),
             };
         }
         return RollBurnDetection::default();
@@ -322,12 +423,12 @@ pub fn detect_roll_burn_bleed(project: &WsheetProject) -> RollBurnDetection {
     let (leader_ratio, tail_ratio) = rayon::join(
         || {
             decode_frame_cropped(&project.frames[0])
-                .map(|pm| detect_edge_burn_from_pixmap(&pm, true))
+                .map(|pm| detect_edge_burn_from_pixmap_edge(&pm, leader_edge))
                 .unwrap_or(0.0)
         },
         || {
             decode_frame_cropped(&project.frames[total - 1])
-                .map(|pm| detect_edge_burn_from_pixmap(&pm, false))
+                .map(|pm| detect_edge_burn_from_pixmap_edge(&pm, tail_edge))
                 .unwrap_or(0.0)
         },
     );
@@ -503,6 +604,240 @@ fn apply_optical_burn_bleed(strip_pm: &mut Pixmap, params: &StripBurnParams) {
             }
         }
     });
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VerticalStripBurnParams {
+    /// Bottom-to-top leader burn boundary Y (burn bleeds upward from bottom edge `row_strip_h` to `leader_base_y`).
+    leader_base_y: Option<f32>,
+    /// Top-to-bottom tail burn boundary `(tail_base_y, min_y)` (burn bleeds downward from `min_y` to `tail_base_y`).
+    tail_base_y: Option<(f32, f32)>,
+    fw: f32,
+    mm_to_px: f32,
+    strip_w: f32,
+    rebate_w: f32,
+    frame_w: f32,
+    halation: f32,
+    is_matte_paper: bool,
+}
+
+impl VerticalStripBurnParams {
+    fn is_active(&self) -> bool {
+        self.leader_base_y.is_some() || self.tail_base_y.is_some()
+    }
+}
+
+/// Vertical-strip Optical Contact Print Leader (bottom edge upward) / Tail (top edge downward)
+/// burn bleed onto the left & right 120 rebates, matching horizontal `apply_optical_burn_bleed` 1:1.
+fn apply_optical_burn_bleed_vertical(strip_pm: &mut Pixmap, params: &VerticalStripBurnParams) {
+    if !params.is_active() {
+        return;
+    }
+    let w = strip_pm.width() as usize;
+    let h = strip_pm.height() as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+
+    let gate_white = (253.0f32, 251.0f32, 248.0f32);
+    let outer_white = if params.is_matte_paper {
+        (231.0f32, 228.0f32, 223.0f32)
+    } else {
+        (245.0f32, 242.0f32, 237.0f32)
+    };
+    let inv_span = 1.0 / (params.fw * 1.30).max(1e-4);
+    let inv_strip_w = 1.0 / params.strip_w.max(1.0);
+    let inv_rebate_w = 1.0 / params.rebate_w.max(1.0);
+    let gate_right = params.rebate_w + params.frame_w;
+
+    // Precompute per-column outer rebate white tone and wavy leader/tail burn thresholds
+    struct ColBurnData {
+        tr: f32,
+        tg: f32,
+        tb: f32,
+        leader_edge: Option<f32>,
+        tail_edge: Option<(f32, f32)>,
+    }
+
+    let col_data: Vec<ColBurnData> = (0..w)
+        .map(|px| {
+            let x = px as f32;
+            let xn = x * inv_strip_w;
+            let d_out = if x < params.rebate_w {
+                ((params.rebate_w - x) * inv_rebate_w).clamp(0.0, 1.0)
+            } else if x > gate_right {
+                ((x - gate_right) * inv_rebate_w).clamp(0.0, 1.0)
+            } else {
+                0.35
+            };
+            let d_curve = d_out.powf(0.85);
+            let tr = gate_white.0 + (outer_white.0 - gate_white.0) * d_curve;
+            let tg = gate_white.1 + (outer_white.1 - gate_white.1) * d_curve;
+            let tb = gate_white.2 + (outer_white.2 - gate_white.2) * d_curve;
+
+            let leader_edge = params
+                .leader_base_y
+                .map(|by| by + burn_wave_mm(xn, 1.37) * params.mm_to_px + params.fw * 0.65);
+            let tail_edge = params.tail_base_y.map(|(by, min_y)| {
+                (
+                    by + burn_wave_mm(xn, 4.19) * params.mm_to_px - params.fw * 0.65,
+                    min_y,
+                )
+            });
+
+            ColBurnData {
+                tr,
+                tg,
+                tb,
+                leader_edge,
+                tail_edge,
+            }
+        })
+        .collect();
+
+    let pixels = strip_pm.pixels_mut();
+    pixels.par_chunks_mut(w).enumerate().for_each(|(py, row)| {
+        let y = py as f32;
+        for (px, dst) in row.iter_mut().enumerate() {
+            let cd = &col_data[px];
+            let mut t = 0.0f32;
+            if let Some(edge) = cd.leader_edge {
+                let u = ((edge - y) * inv_span).clamp(0.0, 1.0);
+                let tl = 1.0 - (u * u * (3.0 - 2.0 * u));
+                if tl > t {
+                    t = tl;
+                }
+            }
+            if let Some((edge, min_y)) = cd.tail_edge {
+                if y >= min_y {
+                    let u = ((y - edge) * inv_span).clamp(0.0, 1.0);
+                    let tt = 1.0 - (u * u * (3.0 - 2.0 * u));
+                    if tt > t {
+                        t = tt;
+                    }
+                }
+            }
+            if t <= 0.001 {
+                continue;
+            }
+
+            let a = dst.alpha();
+            if a == 0 {
+                continue;
+            }
+            let (sr, sg, sb) = if a == 255 {
+                (dst.red() as f32, dst.green() as f32, dst.blue() as f32)
+            } else {
+                let inv_a = 255.0 / a as f32;
+                (
+                    (dst.red() as f32 * inv_a).min(255.0),
+                    (dst.green() as f32 * inv_a).min(255.0),
+                    (dst.blue() as f32 * inv_a).min(255.0),
+                )
+            };
+
+            let edge_gate = (t / 0.15).clamp(0.0, 1.0);
+            let hal = (-((t - 0.45) / 0.24).powi(2)).exp() * params.halation * edge_gate;
+            let blend_alpha = (t * 0.96).clamp(0.0, 0.96);
+            let inv_b = 1.0 - blend_alpha;
+            let blended_r = sr * inv_b + cd.tr * blend_alpha;
+            let blended_g = sg * inv_b + cd.tg * blend_alpha;
+            let blended_b = sb * inv_b + cd.tb * blend_alpha;
+
+            let out_r = (blended_r + 34.0 * hal).clamp(0.0, 255.0);
+            let out_g = (blended_g - 18.0 * hal).clamp(0.0, 255.0);
+            let out_b = (blended_b - 42.0 * hal).clamp(0.0, 255.0);
+
+            let out_a = if a == 255 {
+                255u8
+            } else {
+                (a as f32 + (255.0 - a as f32) * blend_alpha)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            let af = out_a as f32 / 255.0;
+            let pm_r = (out_r * af).round().clamp(0.0, out_a as f32) as u8;
+            let pm_g = (out_g * af).round().clamp(0.0, out_a as f32) as u8;
+            let pm_b = (out_b * af).round().clamp(0.0, out_a as f32) as u8;
+            if let Some(pm) = PremultipliedColorU8::from_rgba(pm_r, pm_g, pm_b, out_a) {
+                *dst = pm;
+            }
+        }
+    });
+}
+
+/// Lossless 90° CCW transpose of a transparent source pixmap (`src_w × src_h`) onto a destination
+/// pixmap (`src_h × src_w`) using standard premultiplied `SourceOver` compositing:
+/// `(u, v) -> (x = v, y = src_w - 1 - u)`.
+fn composite_pixmap_ccw90(dst: &mut Pixmap, src: &Pixmap) {
+    let src_w = src.width() as usize;
+    let src_h = src.height() as usize;
+    let dst_w = dst.width() as usize;
+    let dst_h = dst.height() as usize;
+    if src_w == 0 || src_h == 0 || dst_w != src_h || dst_h != src_w {
+        return;
+    }
+
+    let src_pixels = src.pixels();
+    let dst_pixels = dst.pixels_mut();
+    for v in 0..src_h {
+        let src_row = &src_pixels[v * src_w..(v + 1) * src_w];
+        for (u, &sp) in src_row.iter().enumerate() {
+            let sa = sp.alpha();
+            if sa == 0 {
+                continue;
+            }
+            let dy = dst_h - 1 - u;
+            let dst_slot = &mut dst_pixels[dy * dst_w + v];
+            if sa == 255 {
+                *dst_slot = sp;
+            } else {
+                let dp = *dst_slot;
+                let inv_a = 1.0 - (sa as f32 / 255.0);
+                let out_a = (sa as f32 + dp.alpha() as f32 * inv_a)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let max_c = out_a as f32;
+                let out_r = (sp.red() as f32 + dp.red() as f32 * inv_a)
+                    .round()
+                    .clamp(0.0, max_c) as u8;
+                let out_g = (sp.green() as f32 + dp.green() as f32 * inv_a)
+                    .round()
+                    .clamp(0.0, max_c) as u8;
+                let out_b = (sp.blue() as f32 + dp.blue() as f32 * inv_a)
+                    .round()
+                    .clamp(0.0, max_c) as u8;
+                if let Some(pm) = PremultipliedColorU8::from_rgba(out_r, out_g, out_b, out_a) {
+                    *dst_slot = pm;
+                }
+            }
+        }
+    }
+}
+
+/// Returns a new pixmap containing the lossless 90° CCW rotation of `src`:
+/// `(u, v) -> (x = v, y = src_w - 1 - u)`.
+fn transpose_pixmap_ccw90(src: &Pixmap) -> Option<Pixmap> {
+    let src_w = src.width() as usize;
+    let src_h = src.height() as usize;
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let mut out = Pixmap::new(src.height(), src.width())?;
+    let src_pixels = src.pixels();
+    let dst_pixels = out.pixels_mut();
+    let dst_w = src_h;
+    let dst_h = src_w;
+    for v in 0..src_h {
+        let src_row = &src_pixels[v * src_w..(v + 1) * src_w];
+        for (u, &sp) in src_row.iter().enumerate() {
+            if sp.alpha() != 0 {
+                let dy = dst_h - 1 - u;
+                dst_pixels[dy * dst_w + v] = sp;
+            }
+        }
+    }
+    Some(out)
 }
 
 fn parse_hex_rgb(hex: &str) -> (u8, u8, u8) {
@@ -2295,7 +2630,7 @@ fn resolve_marking_char_font<'a, 'f>(
     font_mono: &'a FontRef<'f>,
     px_size: f32,
 ) -> (&'a FontRef<'f>, f32, f32) {
-    if ch == '·' || ch == '→' {
+    if ch == '·' || ch == '→' || ch == '↑' {
         (font_mono, px_size * 0.84, -px_size * 0.02)
     } else if !ch.is_whitespace()
         && font_hand_reg.glyph_id(ch) == GlyphId(0)
@@ -2758,6 +3093,732 @@ fn draw_cut_tick_marking(
     }
 }
 
+/// Draws a horizontal organic 2-pass grease-pencil split line across a vertical 120 film strip
+/// (`x: strip_x - 2.0mm .. strip_x + strip_w + 2.0mm`), a short upward hook on the left end (`↑`),
+/// and a neatly fitted horizontal Option B handwritten label along the 3.8mm inter-frame gap
+/// (or bottom outer gutter for Cut #1) so it never overlaps adjacent strips.
+#[allow(clippy::too_many_arguments)]
+fn draw_vertical_strip_split_marking(
+    pixmap: &mut Pixmap,
+    font_hand_reg: &FontRef<'_>,
+    font_mono: &FontRef<'_>,
+    strip_x: f32,
+    strip_y: f32,
+    strip_w: f32,
+    row_strip_h: f32,
+    rebate_w: f32,
+    split_y: f32,
+    is_first_cut: bool,
+    px_per_mm: f32,
+    marking: &ComputedCutMarking,
+    base_rgb: (u8, u8, u8),
+    is_light_surface: bool,
+    scale_f: f32,
+    strip_xf: Transform,
+    strip_tilt_deg: f32,
+) {
+    let rgb = marker_color_rgb_for_surface(&marking.color, is_light_surface);
+    let x_left = strip_x - 2.0 * px_per_mm;
+    let x_right = strip_x + strip_w + 2.0 * px_per_mm;
+    let seed = marking.seed;
+
+    let primary_alpha = if is_light_surface { 214u8 } else { 208u8 };
+    let secondary_alpha = 74u8;
+    let primary_w = (0.34 * px_per_mm).min(3.6 * scale_f).max(1.15);
+    let secondary_w = (0.19 * px_per_mm).min(2.0 * scale_f).max(0.70);
+
+    // 2-pass organic hand-drawn grease-pencil horizontal split line
+    let segs = 18u32;
+    for pass in 0..2u32 {
+        let mut pb = PathBuilder::new();
+        let y_bias = if pass == 0 { 0.0 } else { 0.45 * scale_f };
+        let jitter_amp = if pass == 0 {
+            (0.24 * px_per_mm).min(2.2 * scale_f)
+        } else {
+            (0.20 * px_per_mm).min(1.8 * scale_f)
+        };
+        for s in 0..=segs {
+            let t = s as f32 / segs as f32;
+            let px = x_left + (x_right - x_left) * t;
+            let jy = if s == 0 && pass == 0 {
+                0.0
+            } else {
+                (hash_f32(
+                    seed.wrapping_add(pass.wrapping_mul(7919))
+                        .wrapping_add(s.wrapping_mul(31))
+                        .wrapping_add(17),
+                ) - 0.5)
+                    * jitter_amp
+            };
+            let py = split_y + y_bias + jy;
+            if s == 0 {
+                pb.move_to(px, py);
+            } else {
+                pb.line_to(px, py);
+            }
+        }
+        if let Some(path) = pb.finish() {
+            let mut paint = Paint::default();
+            paint.set_color(Color::from_rgba8(
+                rgb.0,
+                rgb.1,
+                rgb.2,
+                if pass == 0 {
+                    primary_alpha
+                } else {
+                    secondary_alpha
+                },
+            ));
+            paint.anti_alias = true;
+            let mut stroke = Stroke::default();
+            stroke.width = if pass == 0 { primary_w } else { secondary_w };
+            stroke.line_cap = LineCap::Round;
+            stroke.line_join = LineJoin::Round;
+            pixmap.stroke_path(&path, &paint, &stroke, strip_xf, None);
+        }
+    }
+
+    // Short upward hook on left end (`split_y -> split_y - 2.6mm`) indicating upward film travel
+    let hook_len = 2.6 * px_per_mm;
+    for pass in 0..2u32 {
+        let mut pb = PathBuilder::new();
+        let hook_segs = 4u32;
+        let x_bias = if pass == 0 { 0.0 } else { 0.45 * scale_f };
+        for s in 0..=hook_segs {
+            let t = s as f32 / hook_segs as f32;
+            let py = split_y - hook_len * t;
+            let jx = if s == 0 && pass == 0 {
+                0.0
+            } else {
+                (hash_f32(
+                    seed.wrapping_add(pass.wrapping_mul(3571))
+                        .wrapping_add(s.wrapping_mul(53))
+                        .wrapping_add(41),
+                ) - 0.5)
+                    * (0.12 * px_per_mm).min(1.0 * scale_f)
+            };
+            let px = x_left + x_bias + jx;
+            if s == 0 {
+                pb.move_to(px, py);
+            } else {
+                pb.line_to(px, py);
+            }
+        }
+        if let Some(path) = pb.finish() {
+            let mut paint = Paint::default();
+            paint.set_color(Color::from_rgba8(
+                rgb.0,
+                rgb.1,
+                rgb.2,
+                if pass == 0 {
+                    primary_alpha
+                } else {
+                    secondary_alpha
+                },
+            ));
+            paint.anti_alias = true;
+            let mut stroke = Stroke::default();
+            stroke.width = if pass == 0 {
+                (0.30 * px_per_mm).min(3.2 * scale_f).max(1.05)
+            } else {
+                (0.16 * px_per_mm).min(1.7 * scale_f).max(0.65)
+            };
+            stroke.line_cap = LineCap::Round;
+            stroke.line_join = LineJoin::Round;
+            pixmap.stroke_path(&path, &paint, &stroke, strip_xf, None);
+        }
+    }
+
+    // Horizontal Option B handwritten label fitted neatly within [rebate_w + 1.4mm .. strip_w - rebate_w - 1.4mm]
+    if !marking.label.is_empty() {
+        let label_min_x = strip_x + rebate_w + 1.4 * px_per_mm;
+        let label_max_x = strip_x + strip_w - rebate_w - 1.4 * px_per_mm;
+        let pad_h = 0.8 * px_per_mm;
+        let avail_w = (label_max_x - label_min_x - pad_h * 2.0).max(8.0 * px_per_mm);
+        let base_size = (2.65 * px_per_mm).min(24.0 * scale_f).max(5.0);
+        let base_track = (0.03 * px_per_mm).min(0.30 * scale_f);
+
+        let raw_w =
+            measure_marking_hand_width(font_hand_reg, font_mono, &marking.label, base_size, base_track);
+        let fit_ratio = if raw_w > avail_w && raw_w > 0.0 {
+            (avail_w / raw_w).clamp(0.55, 1.0)
+        } else {
+            1.0
+        };
+        let label_size = (base_size * fit_ratio).max(4.5);
+        let label_track = base_track * fit_ratio;
+        let fitted_w =
+            measure_marking_hand_width(font_hand_reg, font_mono, &marking.label, label_size, label_track);
+
+        let text_x = label_min_x + pad_h;
+        let label_y = if is_first_cut {
+            // Place below bottom edge of strip so Cut #1 photo gate stays completely untouched
+            strip_y + row_strip_h + 2.2 * px_per_mm + label_size * 0.30
+        } else {
+            // Subtle film-base backing pill inside the 3.8mm gap so text reads crisply over the split line
+            let pill_h = (label_size * 1.18).clamp(2.4 * px_per_mm, 3.4 * px_per_mm);
+            let pill_w = (fitted_w + pad_h * 2.0).min((label_max_x - label_min_x).max(4.0));
+            if let Some(pill_path) = rounded_rect_path(
+                label_min_x,
+                split_y - pill_h * 0.5,
+                pill_w,
+                pill_h,
+                pill_h * 0.35,
+            ) {
+                let mut pill_paint = Paint::default();
+                pill_paint.set_color(Color::from_rgba8(base_rgb.0, base_rgb.1, base_rgb.2, 224));
+                pill_paint.anti_alias = true;
+                pixmap.fill_path(&pill_path, &pill_paint, FillRule::Winding, strip_xf, None);
+            }
+            split_y + label_size * 0.30
+        };
+
+        let mut pt = Point::from_xy(text_x, label_y);
+        strip_xf.map_point(&mut pt);
+        let text_alpha = if is_light_surface { 222u8 } else { 218u8 };
+        let hand_tilt = strip_tilt_deg - 1.6;
+
+        draw_marking_hand_text(
+            pixmap,
+            font_hand_reg,
+            font_mono,
+            &marking.label,
+            pt.x,
+            pt.y,
+            label_size,
+            (rgb.0, rgb.1, rgb.2, text_alpha),
+            label_track,
+            hand_tilt,
+            marking.seed.wrapping_add(501),
+        );
+        if scale_f >= 0.5 {
+            draw_marking_hand_text(
+                pixmap,
+                font_hand_reg,
+                font_mono,
+                &marking.label,
+                pt.x + 0.4 * scale_f,
+                pt.y,
+                label_size,
+                (rgb.0, rgb.1, rgb.2, 58),
+                label_track,
+                hand_tilt,
+                marking.seed.wrapping_add(501),
+            );
+        }
+    }
+}
+
+/// Draws a horizontal organic single-cut exception tick arrow from the left outer gutter
+/// (`strip_x - 2.8mm`) into the left 120 rebate (`strip_x + rebate_w - 0.45mm`) at `cy`,
+/// paired with a `-90deg` rotated Option B handwritten label in the left gutter centered at `cy`.
+#[allow(clippy::too_many_arguments)]
+fn draw_vertical_strip_tick_marking(
+    pixmap: &mut Pixmap,
+    font_hand_reg: &FontRef<'_>,
+    font_mono: &FontRef<'_>,
+    strip_x: f32,
+    cy: f32,
+    rebate_w: f32,
+    frame_h: f32,
+    px_per_mm: f32,
+    marking: &ComputedCutMarking,
+    is_light_surface: bool,
+    scale_f: f32,
+    strip_xf: Transform,
+) {
+    let rgb = marker_color_rgb_for_surface(&marking.color, is_light_surface);
+    let x_start = strip_x - 2.8 * px_per_mm;
+    let x_tip = strip_x + rebate_w - 0.45 * px_per_mm;
+    let seed = marking.seed;
+
+    let primary_alpha = if is_light_surface { 214u8 } else { 208u8 };
+    let secondary_alpha = 74u8;
+    let primary_w = (0.32 * px_per_mm).min(3.2 * scale_f).max(1.1);
+    let secondary_w = (0.17 * px_per_mm).min(1.8 * scale_f).max(0.65);
+
+    // 2-pass organic horizontal shaft pointing right into the left rebate
+    let segs = 8u32;
+    let mut tip_y = cy;
+    for pass in 0..2u32 {
+        let mut pb = PathBuilder::new();
+        let y_bias = if pass == 0 { 0.0 } else { 0.45 * scale_f };
+        for s in 0..=segs {
+            let t = s as f32 / segs as f32;
+            let px = x_start + (x_tip - x_start) * t;
+            let jy = (hash_f32(
+                seed.wrapping_add(pass.wrapping_mul(5381))
+                    .wrapping_add(s.wrapping_mul(29))
+                    .wrapping_add(11),
+            ) - 0.5)
+                * (0.18 * px_per_mm).min(1.5 * scale_f);
+            let py = cy + y_bias + jy;
+            if pass == 0 && s == segs {
+                tip_y = py;
+            }
+            if s == 0 {
+                pb.move_to(px, py);
+            } else {
+                pb.line_to(px, py);
+            }
+        }
+        if let Some(path) = pb.finish() {
+            let mut paint = Paint::default();
+            paint.set_color(Color::from_rgba8(
+                rgb.0,
+                rgb.1,
+                rgb.2,
+                if pass == 0 {
+                    primary_alpha
+                } else {
+                    secondary_alpha
+                },
+            ));
+            paint.anti_alias = true;
+            let mut stroke = Stroke::default();
+            stroke.width = if pass == 0 { primary_w } else { secondary_w };
+            stroke.line_cap = LineCap::Round;
+            stroke.line_join = LineJoin::Round;
+            pixmap.stroke_path(&path, &paint, &stroke, strip_xf, None);
+        }
+    }
+
+    // Hand-drawn rightward V arrowhead (`>`) inside the left rebate
+    let wing_dx = (1.15 * px_per_mm).clamp(2.8 * scale_f, 10.5 * scale_f);
+    let wing_dy = wing_dx * 0.78;
+    for pass in 0..2u32 {
+        let y_bias = if pass == 0 { 0.0 } else { 0.40 * scale_f };
+        let w_scale = if pass == 0 { 1.0f32 } else { 0.92 };
+        let p_seed = seed.wrapping_add(pass.wrapping_mul(71));
+        let tx = x_tip;
+        let ty = tip_y + y_bias;
+        let ux = tx - wing_dx * w_scale
+            + (hash_f32(p_seed.wrapping_add(409)) - 0.5) * wing_dx * 0.14;
+        let uy = ty - wing_dy * w_scale
+            + (hash_f32(p_seed.wrapping_add(419)) - 0.5) * wing_dy * 0.16;
+        let bx = tx - wing_dx * w_scale
+            + (hash_f32(p_seed.wrapping_add(431)) - 0.5) * wing_dx * 0.14;
+        let by = ty + wing_dy * w_scale
+            + (hash_f32(p_seed.wrapping_add(439)) - 0.5) * wing_dy * 0.16;
+
+        let mut pb = PathBuilder::new();
+        let c1x = (ux + tx) * 0.5 + wing_dx * 0.06;
+        let c1y = (uy + ty) * 0.5 + wing_dy * 0.05;
+        let c2x = (bx + tx) * 0.5 + wing_dx * 0.06;
+        let c2y = (by + ty) * 0.5 - wing_dy * 0.05;
+        pb.move_to(ux, uy);
+        pb.quad_to(c1x, c1y, tx, ty);
+        pb.quad_to(c2x, c2y, bx, by);
+        if let Some(path) = pb.finish() {
+            let mut paint = Paint::default();
+            paint.set_color(Color::from_rgba8(
+                rgb.0,
+                rgb.1,
+                rgb.2,
+                if pass == 0 {
+                    primary_alpha
+                } else {
+                    secondary_alpha
+                },
+            ));
+            paint.anti_alias = true;
+            let mut stroke = Stroke::default();
+            stroke.width = if pass == 0 {
+                (0.28 * px_per_mm).min(2.8 * scale_f).max(1.0)
+            } else {
+                (0.15 * px_per_mm).min(1.5 * scale_f).max(0.60)
+            };
+            stroke.line_cap = LineCap::Round;
+            stroke.line_join = LineJoin::Round;
+            pixmap.stroke_path(&path, &paint, &stroke, strip_xf, None);
+        }
+    }
+
+    // Rotated -90deg handwritten label rendered to a tiny transparent Pixmap and 90° CCW transposed
+    // into the left outer gutter centered vertically at `cy`
+    if !marking.label.is_empty() {
+        let base_size = (2.45 * px_per_mm).min(22.0 * scale_f).max(5.0);
+        let base_track = (0.025 * px_per_mm).min(0.25 * scale_f);
+        let max_len = (frame_h * 1.45).max(24.0 * px_per_mm);
+        let raw_w = measure_marking_hand_width(
+            font_hand_reg,
+            font_mono,
+            &marking.label,
+            base_size,
+            base_track,
+        );
+        let fit_ratio = if raw_w > max_len && raw_w > 0.0 {
+            (max_len / raw_w).clamp(0.55, 1.0)
+        } else {
+            1.0
+        };
+        let label_size = (base_size * fit_ratio).max(4.5);
+        let label_track = base_track * fit_ratio;
+        let fitted_w = measure_marking_hand_width(
+            font_hand_reg,
+            font_mono,
+            &marking.label,
+            label_size,
+            label_track,
+        );
+
+        let pad_x = (label_size * 0.45).ceil().max(4.0);
+        let pad_y = (label_size * 0.55).ceil().max(4.0);
+        let buf_w = (fitted_w + pad_x * 2.0).ceil().max(8.0) as u32;
+        let buf_h = (label_size * 1.65 + pad_y).ceil().max(8.0) as u32;
+        let baseline_y = (buf_h as f32) * 0.68;
+
+        if let Some(mut label_h_pm) = Pixmap::new(buf_w, buf_h) {
+            let text_alpha = if is_light_surface { 222u8 } else { 218u8 };
+            draw_marking_hand_text(
+                &mut label_h_pm,
+                font_hand_reg,
+                font_mono,
+                &marking.label,
+                pad_x,
+                baseline_y,
+                label_size,
+                (rgb.0, rgb.1, rgb.2, text_alpha),
+                label_track,
+                -1.6,
+                marking.seed.wrapping_add(909),
+            );
+            if scale_f >= 0.5 {
+                draw_marking_hand_text(
+                    &mut label_h_pm,
+                    font_hand_reg,
+                    font_mono,
+                    &marking.label,
+                    pad_x + 0.4 * scale_f,
+                    baseline_y,
+                    label_size,
+                    (rgb.0, rgb.1, rgb.2, 58),
+                    label_track,
+                    -1.6,
+                    marking.seed.wrapping_add(909),
+                );
+            }
+
+            if let Some(label_v_pm) = transpose_pixmap_ccw90(&label_h_pm) {
+                let u_mid = pad_x + fitted_w * 0.5;
+                let y_mid = (buf_w as f32 - 1.0) - u_mid;
+                let label_dst_x = strip_x - 3.6 * px_per_mm - baseline_y;
+                let label_dst_y = cy - y_mid;
+                let (tx, ty, quality) = if strip_xf.is_identity() {
+                    (label_dst_x.round(), label_dst_y.round(), FilterQuality::Nearest)
+                } else {
+                    (label_dst_x, label_dst_y, FilterQuality::Bilinear)
+                };
+                let label_xf = Transform::from_translate(tx, ty).post_concat(strip_xf);
+                let paint = PixmapPaint {
+                    opacity: 1.0,
+                    blend_mode: BlendMode::SourceOver,
+                    quality,
+                };
+                pixmap.draw_pixmap(0, 0, label_v_pm.as_ref(), &paint, label_xf, None);
+            }
+        }
+    }
+}
+
+/// Draws ISO 732 120 Medium Format slim top & bottom rebate markings onto a horizontal strip pixmap
+/// (height = 61.5mm). Shared 1:1 between horizontal 120 strips and vertical 90° CCW 120 strips
+/// (where it renders onto a transparent horizontal buffer that is losslessly transposed 90° CCW).
+#[allow(clippy::too_many_arguments)]
+fn draw_120_rebate_markings(
+    target_pm: &mut Pixmap,
+    row_cols: usize,
+    row_start_idx: usize,
+    row_frame_u: &[f32],
+    frame_travel_px: f32,
+    frame_travel_mm: f32,
+    frame_gap: f32,
+    mm_to_px: f32,
+    frames: &[FrameItem],
+    preset: &FilmStockPreset,
+    effective_rebate_label: &str,
+    rebate_font: &FontRef<'_>,
+    rebate_text_size: f32,
+    top_text_y: f32,
+    bot_text_y: f32,
+    label_size_mult: f32,
+    label_tracking_px: f32,
+    idx_tracking_px: f32,
+    txt_rgb: (u8, u8, u8),
+    glow_rgb: (u8, u8, u8),
+    glow_strength: f32,
+    text_alpha: u8,
+    bold_rebate: bool,
+    bold_indices: bool,
+) {
+    for col in 0..row_cols {
+        let fx = row_frame_u[col];
+        let frame_idx = row_start_idx + col;
+        let frame_num_str = frames
+            .get(frame_idx)
+            .map(|f| f.frame_number.clone())
+            .unwrap_or_else(|| format!("{}", frame_idx + 1));
+
+        // Top slim rebate (y: 0.00..2.75mm): film name/code + right-aligned roll/batch # (41, 42, 43...)
+        if frame_travel_mm < 34.0 {
+            // Narrow 120 panoramic frames (e.g. P27 22×56mm / P27 CCW):
+            // render top rebate in 2-cut spans (starting on even `col`) to match physical 120 pitch.
+            if col % 2 == 0 {
+                let pair_idx = frame_idx / 2;
+                let batch_str = format!("{}", 41 + pair_idx);
+                let batch_size = (rebate_text_size * 0.88).max(2.6);
+                let batch_w =
+                    measure_text_width(rebate_font, &batch_str, batch_size, idx_tracking_px);
+                let batch_alpha = ((text_alpha as f32) * 0.82).round().clamp(1.0, 255.0) as u8;
+
+                if col + 1 < row_cols {
+                    let span_w = frame_travel_px * 2.0 + frame_gap;
+                    let batch_x = fx + span_w - 2.2 * mm_to_px - batch_w;
+                    draw_glow_rebate_text(
+                        target_pm,
+                        rebate_font,
+                        &batch_str,
+                        batch_x,
+                        top_text_y,
+                        batch_size,
+                        txt_rgb,
+                        glow_rgb,
+                        glow_strength * 0.78,
+                        batch_alpha,
+                        idx_tracking_px,
+                        false,
+                    );
+
+                    if !effective_rebate_label.is_empty() {
+                        let base_label = effective_rebate_label.to_uppercase();
+                        let label_x = fx + frame_travel_px * 0.14;
+                        let avail_w = (batch_x - 2.4 * mm_to_px - label_x).max(4.0 * mm_to_px);
+                        let label_size = rebate_text_size * label_size_mult;
+
+                        let top_label = if pair_idx % 2 == 1 && !preset.secondary_code.is_empty() {
+                            let sec_upper = preset.secondary_code.to_uppercase();
+                            if !base_label.contains(&sec_upper) {
+                                let combined = format!("{base_label}  {sec_upper}");
+                                let combined_w = measure_text_width(
+                                    rebate_font,
+                                    &combined,
+                                    label_size,
+                                    label_tracking_px,
+                                );
+                                if combined_w <= avail_w {
+                                    combined
+                                } else {
+                                    base_label
+                                }
+                            } else {
+                                base_label
+                            }
+                        } else {
+                            base_label
+                        };
+
+                        let raw_w = measure_text_width(
+                            rebate_font,
+                            &top_label,
+                            label_size,
+                            label_tracking_px,
+                        );
+                        let fit_ratio = if raw_w > avail_w && raw_w > 0.0 {
+                            (avail_w / raw_w).clamp(0.70, 1.0)
+                        } else {
+                            1.0
+                        };
+                        draw_glow_rebate_text(
+                            target_pm,
+                            rebate_font,
+                            &top_label,
+                            label_x,
+                            top_text_y,
+                            label_size * fit_ratio,
+                            txt_rgb,
+                            glow_rgb,
+                            glow_strength,
+                            text_alpha,
+                            label_tracking_px * fit_ratio,
+                            bold_rebate,
+                        );
+                    }
+                } else if row_cols == 1 {
+                    // Single-cut narrow strip: draw film stock label fitted within 22mm frame span (omit batch #)
+                    if !effective_rebate_label.is_empty() {
+                        let top_label = effective_rebate_label.to_uppercase();
+                        let label_x = fx + frame_travel_px * 0.10;
+                        let avail_w = (frame_travel_px * 0.80).max(4.0 * mm_to_px);
+                        let label_size = rebate_text_size * label_size_mult;
+                        let raw_w = measure_text_width(
+                            rebate_font,
+                            &top_label,
+                            label_size,
+                            label_tracking_px,
+                        );
+                        let fit_ratio = if raw_w > avail_w && raw_w > 0.0 {
+                            (avail_w / raw_w).clamp(0.55, 1.0)
+                        } else {
+                            1.0
+                        };
+                        draw_glow_rebate_text(
+                            target_pm,
+                            rebate_font,
+                            &top_label,
+                            label_x,
+                            top_text_y,
+                            label_size * fit_ratio,
+                            txt_rgb,
+                            glow_rgb,
+                            glow_strength,
+                            text_alpha,
+                            label_tracking_px * fit_ratio,
+                            bold_rebate,
+                        );
+                    }
+                } else {
+                    // Odd trailing single cut on multi-cut strip: right-aligned batch number only
+                    let batch_x = fx + frame_travel_px - 2.2 * mm_to_px - batch_w;
+                    draw_glow_rebate_text(
+                        target_pm,
+                        rebate_font,
+                        &batch_str,
+                        batch_x,
+                        top_text_y,
+                        batch_size,
+                        txt_rgb,
+                        glow_rgb,
+                        glow_strength * 0.78,
+                        batch_alpha,
+                        idx_tracking_px,
+                        false,
+                    );
+                }
+            }
+        } else {
+            let batch_str = format!("{}", 41 + frame_idx);
+            let batch_size = (rebate_text_size * 0.88).max(2.6);
+            let batch_w = measure_text_width(rebate_font, &batch_str, batch_size, idx_tracking_px);
+            let batch_x = fx + frame_travel_px - 2.2 * mm_to_px - batch_w;
+            let batch_alpha = ((text_alpha as f32) * 0.82).round().clamp(1.0, 255.0) as u8;
+            draw_glow_rebate_text(
+                target_pm,
+                rebate_font,
+                &batch_str,
+                batch_x,
+                top_text_y,
+                batch_size,
+                txt_rgb,
+                glow_rgb,
+                glow_strength * 0.78,
+                batch_alpha,
+                idx_tracking_px,
+                false,
+            );
+
+            if !effective_rebate_label.is_empty() {
+                let base_label = effective_rebate_label.to_uppercase();
+                let label_x = fx + frame_travel_px * 0.14;
+                let avail_w = (batch_x - 2.4 * mm_to_px - label_x).max(4.0 * mm_to_px);
+                let label_size = rebate_text_size * label_size_mult;
+
+                let top_label = if frame_idx % 2 == 1 && !preset.secondary_code.is_empty() {
+                    let sec_upper = preset.secondary_code.to_uppercase();
+                    if !base_label.contains(&sec_upper) {
+                        let combined = format!("{base_label}  {sec_upper}");
+                        let combined_w = measure_text_width(
+                            rebate_font,
+                            &combined,
+                            label_size,
+                            label_tracking_px,
+                        );
+                        if combined_w <= avail_w {
+                            combined
+                        } else {
+                            base_label
+                        }
+                    } else {
+                        base_label
+                    }
+                } else {
+                    base_label
+                };
+
+                let raw_w =
+                    measure_text_width(rebate_font, &top_label, label_size, label_tracking_px);
+                let fit_ratio = if raw_w > avail_w && raw_w > 0.0 {
+                    (avail_w / raw_w).clamp(0.70, 1.0)
+                } else {
+                    1.0
+                };
+                draw_glow_rebate_text(
+                    target_pm,
+                    rebate_font,
+                    &top_label,
+                    label_x,
+                    top_text_y,
+                    label_size * fit_ratio,
+                    txt_rgb,
+                    glow_rgb,
+                    glow_strength,
+                    text_alpha,
+                    label_tracking_px * fit_ratio,
+                    bold_rebate,
+                );
+            }
+        }
+
+        // Bottom slim rebate (y: 58.75..61.50mm): centered sleek triangle + frame number (`▸ 1`, `▸ 2`, ...)
+        let idx_size = rebate_text_size * if bold_indices { 1.06 } else { 1.0 };
+        let num_w = measure_text_width(rebate_font, &frame_num_str, idx_size, idx_tracking_px);
+        let tri_w = 0.92 * mm_to_px;
+        let tri_h = 0.74 * mm_to_px;
+        let tri_gap = 0.68 * mm_to_px;
+        let total_w = tri_w + tri_gap + num_w;
+        let start_x = fx + frame_travel_px * 0.5 - total_w * 0.5;
+        draw_filled_triangle(
+            target_pm,
+            start_x,
+            60.10 * mm_to_px,
+            tri_w,
+            tri_h,
+            txt_rgb,
+            text_alpha,
+        );
+        draw_glow_rebate_text(
+            target_pm,
+            rebate_font,
+            &frame_num_str,
+            start_x + tri_w + tri_gap,
+            bot_text_y,
+            idx_size,
+            txt_rgb,
+            glow_rgb,
+            glow_strength,
+            text_alpha,
+            idx_tracking_px,
+            bold_indices,
+        );
+
+        // Inter-frame boundary registration mark (`▸`) between adjacent frames
+        if col + 1 < row_cols {
+            let gap_cx = fx + frame_travel_px + frame_gap * 0.5;
+            let b_w = 0.62 * mm_to_px;
+            let b_h = 0.50 * mm_to_px;
+            let b_alpha = ((text_alpha as f32) * 0.72).round().clamp(1.0, 255.0) as u8;
+            draw_filled_triangle(
+                target_pm,
+                gap_cx - b_w * 0.5,
+                60.10 * mm_to_px,
+                b_w,
+                b_h,
+                txt_rgb,
+                b_alpha,
+            );
+        }
+    }
+}
+
 /// Resolves the fastest suitable image path for a frame:
 /// - `CatalogThumb` (600x750): prefers the 1400px JPEG preview cache first for instant catalog saves
 /// - Full exports (`Web2400`/`Print300`/`Archival600`): prefers full-resolution linked originals first
@@ -2957,8 +4018,15 @@ where
 
     let cols = project.layout.cols.max(1);
     let rows = project.layout.total_rows_for(project.frames.len());
+    let is_vertical_strip = project.format.is_vertical_strip();
 
-    let strips_top = margin_top + header_h + if has_cut_markings { 52.0 } else { 18.0 } * scale_f;
+    let strips_top = margin_top
+        + header_h
+        + if has_cut_markings && !is_vertical_strip {
+            52.0
+        } else {
+            18.0
+        } * scale_f;
     let strips_avail_h = (h_f - strips_top - margin_bottom).max(400.0 * scale_f);
     let strip_gap = if has_cut_markings { 62.0 } else { 26.0 } * scale_f;
     let max_total_gap = strips_avail_h * 0.32;
@@ -2992,8 +4060,44 @@ where
     };
     let perfs_per_frame = if is_xpan { 14usize } else { 8usize };
 
-    // Exact physical mm geometry for both 135 (ISO 1007 / XPan) and 120 (ISO 732 slim)
-    let (strip_w, strip_h, rebate_h, frame_w, frame_h, frame_gap, side_pad, mm_to_px) = if !is_120 {
+    // Exact physical mm geometry for 135 (ISO 1007 / XPan), horizontal 120 (ISO 732 slim),
+    // and vertical 90° CCW 120 strips (Format120P27Ccw: 61.5mm-wide strips standing side-by-side).
+    let (
+        strip_w,
+        strip_h,
+        rebate_h,
+        frame_w,
+        frame_h,
+        frame_gap,
+        side_pad,
+        mm_to_px,
+        v_strip_gap_px,
+        v_frame_h_mm,
+    ) = if is_vertical_strip {
+        let strip_w_mm = MM120_STRIP_H;
+        let frame_w_mm = MM120_FRAME_H;
+        let frame_h_mm = MM120_FRAME_H / frame_aspect;
+        let rebate_w_mm = MM120_REBATE_H;
+        let strip_gap_mm = if has_cut_markings { 9.5 } else { 6.5 };
+        let num_strips = rows.max(1) as f32;
+        let total_w_mm = num_strips * strip_w_mm + (num_strips - 1.0).max(0.0) * strip_gap_mm;
+        let max_h_mm = MM120_SIDE_PAD * 2.0
+            + cols as f32 * frame_h_mm
+            + (cols.saturating_sub(1) as f32) * MM120_FRAME_GAP;
+        let px_per_mm = (content_w / total_w_mm).min(strips_avail_h / max_h_mm);
+        (
+            strip_w_mm * px_per_mm,
+            max_h_mm * px_per_mm,
+            rebate_w_mm * px_per_mm,
+            frame_w_mm * px_per_mm,
+            frame_h_mm * px_per_mm,
+            MM120_FRAME_GAP * px_per_mm,
+            MM120_SIDE_PAD * px_per_mm,
+            px_per_mm,
+            strip_gap_mm * px_per_mm,
+            frame_h_mm,
+        )
+    } else if !is_120 {
         let strip_w_mm = cols as f32 * pitch_mm_135;
         let mm_scale = (content_w / strip_w_mm).min(max_strip_h_by_height / MM135_STRIP_H);
         (
@@ -3005,6 +4109,8 @@ where
             frame_gap_mm_135 * mm_scale,
             (frame_gap_mm_135 * 0.5) * mm_scale,
             mm_scale,
+            0.0,
+            0.0,
         )
     } else {
         let frame_w_mm = MM120_FRAME_H * frame_aspect;
@@ -3026,13 +4132,24 @@ where
             MM120_FRAME_GAP * mm_scale,
             MM120_SIDE_PAD * mm_scale,
             mm_scale,
+            0.0,
+            0.0,
         )
     };
 
-    let strip_x_base = margin_x + (content_w - strip_w) * 0.5;
-    let total_strips_h =
-        rows as f32 * strip_h + (rows.saturating_sub(1) as f32) * effective_strip_gap;
-    let strips_y_start = strips_top + ((strips_avail_h - total_strips_h).max(0.0) * 0.35);
+    let (strip_x_base, strips_y_start) = if is_vertical_strip {
+        let num_strips = rows.max(1) as f32;
+        let total_block_w = num_strips * strip_w + (num_strips - 1.0).max(0.0) * v_strip_gap_px;
+        let block_x_start = margin_x + (content_w - total_block_w).max(0.0) * 0.5;
+        let y_start = strips_top + (strips_avail_h - strip_h).max(0.0) * 0.5;
+        (block_x_start, y_start)
+    } else {
+        let x_base = margin_x + (content_w - strip_w) * 0.5;
+        let total_strips_h =
+            rows as f32 * strip_h + (rows.saturating_sub(1) as f32) * effective_strip_gap;
+        let y_start = strips_top + ((strips_avail_h - total_strips_h).max(0.0) * 0.35);
+        (x_base, y_start)
+    };
 
     let proj_path = project.project_path.as_deref().map(Path::new);
     let mut frame_rects: Vec<(String, f32, f32, f32, f32, Transform)> = Vec::new();
@@ -3165,15 +4282,20 @@ where
     let (leader_burn, tail_burn) = match project.options.burn_bleed_mode {
         BurnBleedMode::Off => (0.0f32, 0.0f32),
         BurnBleedMode::Auto => {
+            let (leader_edge, tail_edge) = if is_vertical_strip {
+                (BurnEdge::Bottom, BurnEdge::Top)
+            } else {
+                (BurnEdge::Left, BurnEdge::Right)
+            };
             let lb = prepared_frames
                 .first()
                 .and_then(|o| o.as_ref())
-                .map(|pm| detect_edge_burn_for_export_pixmap(pm, true))
+                .map(|pm| detect_edge_burn_for_export_pixmap_edge(pm, leader_edge))
                 .unwrap_or(0.0);
             let tb = prepared_frames
                 .last()
                 .and_then(|o| o.as_ref())
-                .map(|pm| detect_edge_burn_for_export_pixmap(pm, false))
+                .map(|pm| detect_edge_burn_for_export_pixmap_edge(pm, tail_edge))
                 .unwrap_or(0.0);
             (lb, tb)
         }
@@ -3194,7 +4316,428 @@ where
     let burn_halation = project.options.burn_halation.clamp(0.0, 1.0);
     let is_matte_paper = !is_slide && matches!(project.options.surface, SheetSurface::MattePaper);
 
-    for row in 0..rows {
+    if is_vertical_strip {
+        let rebate_w = rebate_h;
+        let full_strip_h = strip_h;
+        let strip_w_u = strip_w.ceil().max(4.0) as u32;
+
+        for strip_idx in 0..rows {
+            let (row_start_idx, row_cols) =
+                project.layout.row_range_for(strip_idx, project.frames.len());
+            let align_top = project
+                .layout
+                .row_align_right_for(strip_idx, project.frames.len());
+            let is_truncated = row_cols < cols;
+            let row_strip_h = side_pad * 2.0
+                + row_cols as f32 * frame_h
+                + (row_cols.saturating_sub(1) as f32) * frame_gap;
+            let strip_x = strip_x_base + strip_idx as f32 * (strip_w + v_strip_gap_px);
+            let strip_y = if align_top {
+                strips_y_start
+            } else {
+                strips_y_start + (full_strip_h - row_strip_h)
+            };
+
+            let strip_tilt_deg = if project.options.analog_feel {
+                let h = hash_f32(1009 + strip_idx as u32 * 37);
+                let mag = 0.10 + h * 0.18;
+                if strip_idx % 2 == 0 {
+                    mag
+                } else {
+                    -mag
+                }
+            } else {
+                0.0
+            };
+
+            let strip_cx = strip_x + strip_w * 0.5;
+            let strip_cy = strip_y + row_strip_h * 0.5;
+            let is_tilted = strip_tilt_deg.abs() > 0.001;
+            let strip_xf = if is_tilted {
+                Transform::from_translate(-strip_cx, -strip_cy)
+                    .post_rotate(strip_tilt_deg)
+                    .post_translate(strip_cx, strip_cy)
+            } else {
+                Transform::identity()
+            };
+
+            let row_strip_h_u = row_strip_h.ceil().max(4.0) as u32;
+            let mut strip_pm = Pixmap::new(strip_w_u, row_strip_h_u)
+                .ok_or_else(|| "Failed allocating vertical strip pixmap".to_string())?;
+
+            // Layer 1: Film base + deterministic analog grain + left/right glass-contact edge highlights
+            strip_pm.fill(Color::from_rgba8(base_r, base_g, base_b, base_alpha));
+            apply_subtle_grain(
+                &mut strip_pm,
+                0,
+                0,
+                strip_w_u as i32,
+                row_strip_h_u as i32,
+                if is_slide {
+                    4.5
+                } else if use_contact_print {
+                    6.5
+                } else if preset.base_clear_pet {
+                    5.5
+                } else {
+                    8.0
+                },
+                4200 + strip_idx as u32 * 131,
+            );
+
+            let left_edge_alpha_base: u8 = if is_slide {
+                16
+            } else if use_contact_print {
+                26
+            } else {
+                20
+            };
+            let right_edge_alpha_base: u8 = if is_slide {
+                12
+            } else if use_contact_print {
+                16
+            } else {
+                14
+            };
+            if is_tilted {
+                let hl_w = (1.5 * scale_f).max(1.35);
+                let left_edge_alpha = ((left_edge_alpha_base as f32) * 0.80)
+                    .round()
+                    .clamp(1.0, 255.0) as u8;
+                let right_edge_alpha = ((right_edge_alpha_base as f32) * 0.80)
+                    .round()
+                    .clamp(1.0, 255.0) as u8;
+                fill_rect_aa(
+                    &mut strip_pm,
+                    0.0,
+                    0.0,
+                    hl_w,
+                    row_strip_h,
+                    Color::from_rgba8(255, 255, 255, left_edge_alpha),
+                    Transform::identity(),
+                );
+                fill_rect_aa(
+                    &mut strip_pm,
+                    (strip_w - hl_w).max(0.0),
+                    0.0,
+                    hl_w,
+                    row_strip_h,
+                    Color::from_rgba8(255, 255, 255, right_edge_alpha),
+                    Transform::identity(),
+                );
+            } else {
+                let hl_w = (1.1 * scale_f).max(1.0);
+                fill_rect(
+                    &mut strip_pm,
+                    0.0,
+                    0.0,
+                    hl_w,
+                    row_strip_h,
+                    Color::from_rgba8(255, 255, 255, left_edge_alpha_base),
+                    Transform::identity(),
+                );
+                fill_rect(
+                    &mut strip_pm,
+                    (strip_w - hl_w).max(0.0),
+                    0.0,
+                    hl_w,
+                    row_strip_h,
+                    Color::from_rgba8(255, 255, 255, right_edge_alpha_base),
+                    Transform::identity(),
+                );
+            }
+
+            // Truncated cut-edge highlight: bottom edge if top-aligned (End mode), else top edge (Start mode)
+            if is_truncated {
+                let cut_alpha_base: u8 = if is_slide { 56 } else { 42 };
+                let (cut_h, cut_alpha) = if is_tilted {
+                    (
+                        (1.5 * scale_f).max(1.35),
+                        ((cut_alpha_base as f32) * 0.80).round().clamp(1.0, 255.0) as u8,
+                    )
+                } else {
+                    ((1.2 * scale_f).max(1.0), cut_alpha_base)
+                };
+                let cut_y = if align_top {
+                    (row_strip_h - cut_h).max(0.0)
+                } else {
+                    0.0
+                };
+                fill_rect_aa(
+                    &mut strip_pm,
+                    0.0,
+                    cut_y,
+                    strip_w,
+                    cut_h,
+                    Color::from_rgba8(255, 255, 255, cut_alpha),
+                    Transform::identity(),
+                );
+            }
+
+            // Precompute film-travel positions (bottom-to-top) for upright 56×22 frames
+            let mut cursor_u = side_pad;
+            let mut row_frame_u: Vec<f32> = Vec::with_capacity(row_cols);
+            let mut row_frame_fy: Vec<f32> = Vec::with_capacity(row_cols);
+            for col in 0..row_cols {
+                let micro_gap = if project.options.analog_feel && col > 0 {
+                    (hash_f32(8800 + strip_idx as u32 * 41 + col as u32 * 13) - 0.5) * 2.4 * scale_f
+                } else {
+                    0.0
+                };
+                let u = cursor_u + micro_gap;
+                row_frame_u.push(u);
+                row_frame_fy.push(row_strip_h - u - frame_h);
+                cursor_u += frame_h + frame_gap;
+            }
+
+            // Layer 2: Lossless 90° CCW 120 Rebates (left rebate = film stock + batch #, right rebate = ▴ N)
+            if show_rebate_markings {
+                if let Some(mut rebate_h_pm) = Pixmap::new(row_strip_h_u, strip_w_u) {
+                    let rebate_text_size = (1.35 * 1.32 * mm_to_px).max(3.0);
+                    let top_text_y = 1.96 * mm_to_px;
+                    let bot_text_y = 60.66 * mm_to_px;
+                    draw_120_rebate_markings(
+                        &mut rebate_h_pm,
+                        row_cols,
+                        row_start_idx,
+                        &row_frame_u,
+                        frame_h,
+                        v_frame_h_mm,
+                        frame_gap,
+                        mm_to_px,
+                        &project.frames,
+                        preset,
+                        effective_rebate_label,
+                        rebate_font,
+                        rebate_text_size,
+                        top_text_y,
+                        bot_text_y,
+                        label_size_mult,
+                        label_tracking_px,
+                        idx_tracking_px,
+                        txt_rgb,
+                        glow_rgb,
+                        glow_strength,
+                        text_alpha,
+                        bold_rebate,
+                        bold_indices,
+                    );
+                    composite_pixmap_ccw90(&mut strip_pm, &rebate_h_pm);
+                }
+            }
+
+            // Layer 3: Vertical Optical Contact Print Leader (bottom upward) / Tail (top downward) Burn Bleed
+            let leader_base_y =
+                if total_frames > 0 && row_start_idx == 0 && row_cols > 0 && leader_burn > 0.0 {
+                    Some(row_frame_fy[0] + frame_h - leader_burn * frame_h)
+                } else {
+                    None
+                };
+            let tail_base_y = if total_frames > 0 && tail_burn > 0.0 {
+                let last_idx = total_frames - 1;
+                if last_idx >= row_start_idx && last_idx < row_start_idx + row_cols {
+                    let last_col = last_idx - row_start_idx;
+                    let fy_last = row_frame_fy[last_col];
+                    let base_y = fy_last + tail_burn * frame_h;
+                    let min_y = if last_col + 1 == row_cols {
+                        0.0
+                    } else {
+                        (fy_last - frame_gap * 0.5).max(0.0)
+                    };
+                    Some((base_y, min_y))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let v_burn_params = VerticalStripBurnParams {
+                leader_base_y,
+                tail_base_y,
+                fw: (burn_feather * frame_h).max(1.4 * mm_to_px),
+                mm_to_px,
+                strip_w,
+                rebate_w,
+                frame_w,
+                halation: burn_halation,
+                is_matte_paper,
+            };
+            if v_burn_params.is_active() {
+                apply_optical_burn_bleed_vertical(&mut strip_pm, &v_burn_params);
+            }
+
+            // Layer 5: Upright 56×22 Photo Gates (bottom-to-top, composited after burn bleed)
+            let gate_radius = (2.0 * scale_f).max(1.5);
+            let mut gate_mask = Mask::new(strip_w_u, row_strip_h_u);
+            let mut gate_mask_dirty = false;
+            for col in 0..row_cols {
+                let fx = rebate_w;
+                let fy = row_frame_fy[col];
+                let frame_idx = row_start_idx + col;
+                let frame_opt: Option<&FrameItem> = project.frames.get(frame_idx);
+
+                if let Some(gate_path) = rounded_rect_path(fx, fy, frame_w, frame_h, gate_radius) {
+                    let mut gate_bg = Paint::default();
+                    gate_bg.set_color(Color::from_rgba8(6, 6, 8, 255));
+                    gate_bg.anti_alias = true;
+                    strip_pm.fill_path(
+                        &gate_path,
+                        &gate_bg,
+                        FillRule::Winding,
+                        Transform::identity(),
+                        None,
+                    );
+
+                    if let Some(frame) = frame_opt {
+                        if let Some(frame_pm) =
+                            prepared_frames.get(frame_idx).and_then(|o| o.as_ref())
+                        {
+                            if let Some(mask) = gate_mask.as_mut() {
+                                if gate_mask_dirty {
+                                    mask.data_mut().fill(0);
+                                }
+                                mask.fill_path(
+                                    &gate_path,
+                                    FillRule::Winding,
+                                    true,
+                                    Transform::identity(),
+                                );
+                                gate_mask_dirty = true;
+                                strip_pm.draw_pixmap(
+                                    fx.round() as i32,
+                                    fy.round() as i32,
+                                    frame_pm.as_ref(),
+                                    &PixmapPaint::default(),
+                                    Transform::identity(),
+                                    Some(&*mask),
+                                );
+                            }
+                        }
+
+                        frame_rects.push((
+                            frame.id.clone(),
+                            strip_x + fx,
+                            strip_y + fy,
+                            frame_w,
+                            frame_h,
+                            strip_xf,
+                        ));
+                    }
+                }
+            }
+
+            // Composite vertical strip onto sheet pixmap (Analytical AA + Bicubic shader when tilted)
+            let draw_xf = Transform::from_translate(strip_x, strip_y).post_concat(strip_xf);
+            if is_tilted {
+                if let Some(strip_rect) =
+                    tiny_skia::Rect::from_xywh(0.0, 0.0, strip_w, row_strip_h)
+                {
+                    let strip_path = PathBuilder::from_rect(strip_rect);
+                    let strip_paint = Paint {
+                        shader: Pattern::new(
+                            strip_pm.as_ref(),
+                            SpreadMode::Pad,
+                            FilterQuality::Bicubic,
+                            1.0,
+                            Transform::identity(),
+                        ),
+                        blend_mode: BlendMode::SourceOver,
+                        anti_alias: true,
+                        ..Paint::default()
+                    };
+                    pixmap.fill_path(&strip_path, &strip_paint, FillRule::Winding, draw_xf, None);
+                }
+            } else {
+                let paint = PixmapPaint {
+                    opacity: 1.0,
+                    blend_mode: BlendMode::SourceOver,
+                    quality: FilterQuality::Bilinear,
+                };
+                pixmap.draw_pixmap(0, 0, strip_pm.as_ref(), &paint, draw_xf, None);
+            }
+
+            // Upright grease-pencil cut markers (`○` / `✕`) matching strip tilt
+            for col in 0..row_cols {
+                let frame_idx = row_start_idx + col;
+                if let Some(frame) = project.frames.get(frame_idx) {
+                    if !matches!(frame.marker.kind, MarkerKind::None) {
+                        if let Some((_, sfx, sfy, fw, fh, _)) =
+                            frame_rects.iter().find(|r| r.0 == frame.id)
+                        {
+                            draw_grease_pencil_marker(
+                                &mut pixmap,
+                                *sfx,
+                                *sfy,
+                                *fw,
+                                *fh,
+                                &frame.marker.kind,
+                                &frame.marker.color,
+                                frame.marker.seed,
+                                strip_xf,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Vertical strip cut markings (horizontal splits & horizontal left-gutter ticks)
+            if has_cut_markings {
+                for col in 0..row_cols {
+                    let frame_idx = row_start_idx + col;
+                    if let Some(&marking) = markings_by_idx.get(&frame_idx) {
+                        let fy = row_frame_fy[col];
+                        match marking.kind {
+                            CutMarkingKind::Split => {
+                                let split_y = if col == 0 {
+                                    strip_y + row_strip_h - side_pad * 0.45
+                                } else {
+                                    let prev_top = row_frame_fy[col - 1];
+                                    strip_y + (fy + frame_h + prev_top) * 0.5
+                                };
+                                draw_vertical_strip_split_marking(
+                                    &mut pixmap,
+                                    &font_hand_reg,
+                                    &font_mono,
+                                    strip_x,
+                                    strip_y,
+                                    strip_w,
+                                    row_strip_h,
+                                    rebate_w,
+                                    split_y,
+                                    col == 0,
+                                    mm_to_px,
+                                    marking,
+                                    (base_r, base_g, base_b),
+                                    is_light_surface,
+                                    scale_f,
+                                    strip_xf,
+                                    strip_tilt_deg,
+                                );
+                            }
+                            CutMarkingKind::Tick => {
+                                let cy = strip_y + fy + frame_h * 0.5;
+                                draw_vertical_strip_tick_marking(
+                                    &mut pixmap,
+                                    &font_hand_reg,
+                                    &font_mono,
+                                    strip_x,
+                                    cy,
+                                    rebate_w,
+                                    frame_h,
+                                    mm_to_px,
+                                    marking,
+                                    is_light_surface,
+                                    scale_f,
+                                    strip_xf,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for row in 0..rows {
         let (row_start_idx, row_cols) = project.layout.row_range_for(row, project.frames.len());
         let align_right = project.layout.row_align_right_for(row, project.frames.len());
         let is_truncated = row_cols < cols;
@@ -3366,15 +4909,42 @@ where
         // Layer 2: REBATE TRACKS (drawn before Burn Bleed so burned zones wash out edge markings)
         // ------------------------------------------------------------------
         if show_rebate_markings {
-            for col in 0..row_cols {
-                let fx = row_frame_fx[col];
-                let frame_idx = row_start_idx + col;
-                let frame_opt: Option<&FrameItem> = project.frames.get(frame_idx);
-                let frame_num_str = frame_opt
-                    .map(|f| f.frame_number.clone())
-                    .unwrap_or_else(|| format!("{}", frame_idx + 1));
+            if is_120 {
+                draw_120_rebate_markings(
+                    &mut strip_pm,
+                    row_cols,
+                    row_start_idx,
+                    &row_frame_fx,
+                    frame_w,
+                    MM120_FRAME_H * frame_aspect,
+                    frame_gap,
+                    mm_to_px,
+                    &project.frames,
+                    preset,
+                    effective_rebate_label,
+                    rebate_font,
+                    rebate_text_size,
+                    top_text_y,
+                    bot_text_y,
+                    label_size_mult,
+                    label_tracking_px,
+                    idx_tracking_px,
+                    txt_rgb,
+                    glow_rgb,
+                    glow_strength,
+                    text_alpha,
+                    bold_rebate,
+                    bold_indices,
+                );
+            } else {
+                for col in 0..row_cols {
+                    let fx = row_frame_fx[col];
+                    let frame_idx = row_start_idx + col;
+                    let frame_opt: Option<&FrameItem> = project.frames.get(frame_idx);
+                    let frame_num_str = frame_opt
+                        .map(|f| f.frame_number.clone())
+                        .unwrap_or_else(|| format!("{}", frame_idx + 1));
 
-                if !is_120 {
                     // ==============================================================
                     // 35mm (ISO 1007) TOP OUTER MARGIN (y: 0.00..2.00mm, ABOVE perfs)
                     // Clean frame number + film label / secondary code ONLY (NO color patches!)
@@ -3933,284 +5503,6 @@ where
                         use_contact_print,
                         is_slide,
                     );
-                } else {
-                    // ==============================================================
-                    // 120 MEDIUM FORMAT (ISO 732) SLIM TOP & BOTTOM REBATES
-                    // Top (y: 0.00..2.75mm): film name/code + right-aligned roll/batch # (41, 42, 43...)
-                    // Bottom (y: 58.75..61.50mm): centered ▸ N + inter-frame boundary ▸ ONLY
-                    // (NO 35mm half-frame indices, NO DX barcodes, NO color patches!)
-                    // ==============================================================
-                    let frame_w_mm_120 = MM120_FRAME_H * frame_aspect;
-                    if frame_w_mm_120 < 34.0 {
-                        // Narrow 120 vertical panoramic frames (e.g. P27 22×56mm):
-                        // render top rebate in 2-cut spans (starting on even `col`) to match physical 120 pitch.
-                        if col % 2 == 0 {
-                            let pair_idx = frame_idx / 2;
-                            let batch_str = format!("{}", 41 + pair_idx);
-                            let batch_size = (rebate_text_size * 0.88).max(2.6);
-                            let batch_w = measure_text_width(
-                                rebate_font,
-                                &batch_str,
-                                batch_size,
-                                idx_tracking_px,
-                            );
-                            let batch_alpha =
-                                ((text_alpha as f32) * 0.82).round().clamp(1.0, 255.0) as u8;
-
-                            if col + 1 < row_cols {
-                                let span_w = frame_w * 2.0 + frame_gap;
-                                let batch_x = fx + span_w - 2.2 * mm_to_px - batch_w;
-                                draw_glow_rebate_text(
-                                    &mut strip_pm,
-                                    rebate_font,
-                                    &batch_str,
-                                    batch_x,
-                                    top_text_y,
-                                    batch_size,
-                                    txt_rgb,
-                                    glow_rgb,
-                                    glow_strength * 0.78,
-                                    batch_alpha,
-                                    idx_tracking_px,
-                                    false,
-                                );
-
-                                if !effective_rebate_label.is_empty() {
-                                    let base_label = effective_rebate_label.to_uppercase();
-                                    let label_x = fx + frame_w * 0.14;
-                                    let avail_w =
-                                        (batch_x - 2.4 * mm_to_px - label_x).max(4.0 * mm_to_px);
-                                    let label_size = rebate_text_size * label_size_mult;
-
-                                    let top_label =
-                                        if pair_idx % 2 == 1 && !preset.secondary_code.is_empty() {
-                                            let sec_upper = preset.secondary_code.to_uppercase();
-                                            if !base_label.contains(&sec_upper) {
-                                                let combined = format!("{base_label}  {sec_upper}");
-                                                let combined_w = measure_text_width(
-                                                    rebate_font,
-                                                    &combined,
-                                                    label_size,
-                                                    label_tracking_px,
-                                                );
-                                                if combined_w <= avail_w {
-                                                    combined
-                                                } else {
-                                                    base_label
-                                                }
-                                            } else {
-                                                base_label
-                                            }
-                                        } else {
-                                            base_label
-                                        };
-
-                                    let raw_w = measure_text_width(
-                                        rebate_font,
-                                        &top_label,
-                                        label_size,
-                                        label_tracking_px,
-                                    );
-                                    let fit_ratio = if raw_w > avail_w && raw_w > 0.0 {
-                                        (avail_w / raw_w).clamp(0.70, 1.0)
-                                    } else {
-                                        1.0
-                                    };
-                                    draw_glow_rebate_text(
-                                        &mut strip_pm,
-                                        rebate_font,
-                                        &top_label,
-                                        label_x,
-                                        top_text_y,
-                                        label_size * fit_ratio,
-                                        txt_rgb,
-                                        glow_rgb,
-                                        glow_strength,
-                                        text_alpha,
-                                        label_tracking_px * fit_ratio,
-                                        bold_rebate,
-                                    );
-                                }
-                            } else if row_cols == 1 {
-                                // Single-cut narrow strip: draw film stock label fitted within 22mm frame width (omit batch #)
-                                if !effective_rebate_label.is_empty() {
-                                    let top_label = effective_rebate_label.to_uppercase();
-                                    let label_x = fx + frame_w * 0.10;
-                                    let avail_w = (frame_w * 0.80).max(4.0 * mm_to_px);
-                                    let label_size = rebate_text_size * label_size_mult;
-                                    let raw_w = measure_text_width(
-                                        rebate_font,
-                                        &top_label,
-                                        label_size,
-                                        label_tracking_px,
-                                    );
-                                    let fit_ratio = if raw_w > avail_w && raw_w > 0.0 {
-                                        (avail_w / raw_w).clamp(0.55, 1.0)
-                                    } else {
-                                        1.0
-                                    };
-                                    draw_glow_rebate_text(
-                                        &mut strip_pm,
-                                        rebate_font,
-                                        &top_label,
-                                        label_x,
-                                        top_text_y,
-                                        label_size * fit_ratio,
-                                        txt_rgb,
-                                        glow_rgb,
-                                        glow_strength,
-                                        text_alpha,
-                                        label_tracking_px * fit_ratio,
-                                        bold_rebate,
-                                    );
-                                }
-                            } else {
-                                // Odd trailing single cut on multi-cut strip: right-aligned batch number only
-                                let batch_x = fx + frame_w - 2.2 * mm_to_px - batch_w;
-                                draw_glow_rebate_text(
-                                    &mut strip_pm,
-                                    rebate_font,
-                                    &batch_str,
-                                    batch_x,
-                                    top_text_y,
-                                    batch_size,
-                                    txt_rgb,
-                                    glow_rgb,
-                                    glow_strength * 0.78,
-                                    batch_alpha,
-                                    idx_tracking_px,
-                                    false,
-                                );
-                            }
-                        }
-                    } else {
-                        let batch_str = format!("{}", 41 + frame_idx);
-                        let batch_size = (rebate_text_size * 0.88).max(2.6);
-                        let batch_w =
-                            measure_text_width(rebate_font, &batch_str, batch_size, idx_tracking_px);
-                        let batch_x = fx + frame_w - 2.2 * mm_to_px - batch_w;
-                        let batch_alpha = ((text_alpha as f32) * 0.82).round().clamp(1.0, 255.0) as u8;
-                        draw_glow_rebate_text(
-                            &mut strip_pm,
-                            rebate_font,
-                            &batch_str,
-                            batch_x,
-                            top_text_y,
-                            batch_size,
-                            txt_rgb,
-                            glow_rgb,
-                            glow_strength * 0.78,
-                            batch_alpha,
-                            idx_tracking_px,
-                            false,
-                        );
-
-                        if !effective_rebate_label.is_empty() {
-                            let base_label = effective_rebate_label.to_uppercase();
-                            let label_x = fx + frame_w * 0.14;
-                            let avail_w = (batch_x - 2.4 * mm_to_px - label_x).max(4.0 * mm_to_px);
-                            let label_size = rebate_text_size * label_size_mult;
-
-                            let top_label = if frame_idx % 2 == 1 && !preset.secondary_code.is_empty() {
-                                let sec_upper = preset.secondary_code.to_uppercase();
-                                if !base_label.contains(&sec_upper) {
-                                    let combined = format!("{base_label}  {sec_upper}");
-                                    let combined_w = measure_text_width(
-                                        rebate_font,
-                                        &combined,
-                                        label_size,
-                                        label_tracking_px,
-                                    );
-                                    if combined_w <= avail_w {
-                                        combined
-                                    } else {
-                                        base_label
-                                    }
-                                } else {
-                                    base_label
-                                }
-                            } else {
-                                base_label
-                            };
-
-                            let raw_w = measure_text_width(
-                                rebate_font,
-                                &top_label,
-                                label_size,
-                                label_tracking_px,
-                            );
-                            let fit_ratio = if raw_w > avail_w && raw_w > 0.0 {
-                                (avail_w / raw_w).clamp(0.70, 1.0)
-                            } else {
-                                1.0
-                            };
-                            draw_glow_rebate_text(
-                                &mut strip_pm,
-                                rebate_font,
-                                &top_label,
-                                label_x,
-                                top_text_y,
-                                label_size * fit_ratio,
-                                txt_rgb,
-                                glow_rgb,
-                                glow_strength,
-                                text_alpha,
-                                label_tracking_px * fit_ratio,
-                                bold_rebate,
-                            );
-                        }
-                    }
-
-                    // Bottom slim rebate: centered sleek triangle + frame number (`▸ 1`, `▸ 2`, `▸ 3`)
-                    let idx_size =
-                        rebate_text_size * if bold_indices { 1.06 } else { 1.0 };
-                    let num_w =
-                        measure_text_width(rebate_font, &frame_num_str, idx_size, idx_tracking_px);
-                    let tri_w = 0.92 * mm_to_px;
-                    let tri_h = 0.74 * mm_to_px;
-                    let tri_gap = 0.68 * mm_to_px;
-                    let total_w = tri_w + tri_gap + num_w;
-                    let start_x = fx + frame_w * 0.5 - total_w * 0.5;
-                    draw_filled_triangle(
-                        &mut strip_pm,
-                        start_x,
-                        60.10 * mm_to_px,
-                        tri_w,
-                        tri_h,
-                        txt_rgb,
-                        text_alpha,
-                    );
-                    draw_glow_rebate_text(
-                        &mut strip_pm,
-                        rebate_font,
-                        &frame_num_str,
-                        start_x + tri_w + tri_gap,
-                        bot_text_y,
-                        idx_size,
-                        txt_rgb,
-                        glow_rgb,
-                        glow_strength,
-                        text_alpha,
-                        idx_tracking_px,
-                        bold_indices,
-                    );
-
-                    // Inter-frame boundary registration mark (`▸`) between adjacent frames
-                    if col + 1 < row_cols {
-                        let gap_cx = fx + frame_w + frame_gap * 0.5;
-                        let b_w = 0.62 * mm_to_px;
-                        let b_h = 0.50 * mm_to_px;
-                        let b_alpha = ((text_alpha as f32) * 0.72).round().clamp(1.0, 255.0) as u8;
-                        draw_filled_triangle(
-                            &mut strip_pm,
-                            gap_cx - b_w * 0.5,
-                            60.10 * mm_to_px,
-                            b_w,
-                            b_h,
-                            txt_rgb,
-                            b_alpha,
-                        );
-                    }
                 }
             }
         }
@@ -4510,6 +5802,7 @@ where
                     }
                 }
             }
+        }
         }
     }
 
@@ -6940,5 +8233,527 @@ mod tests {
                 col + 1
             );
         }
+    }
+
+    #[test]
+    fn format_120_p27_ccw_vertical_strips_start_end_alignment_rebates_and_modes() {
+        use crate::model::FilmFormat;
+
+        let presets = builtin_presets();
+        let portra = presets
+            .iter()
+            .find(|p| p.id == "kodak-portra-400")
+            .expect("kodak-portra-400 preset must exist");
+        let velvia = presets
+            .iter()
+            .find(|p| p.id == "fuji-velvia-50")
+            .expect("fuji-velvia-50 preset must exist");
+
+        let make_ccw_project = |count: usize, anchor: StripCutAnchor, mode: StripRenderMode| {
+            let mut proj = WsheetProject::default();
+            proj.format = FilmFormat::Format120P27Ccw;
+            proj.layout = FilmFormat::Format120P27Ccw.default_layout();
+            proj.layout.cut_anchor = anchor;
+            proj.film_stock_id = portra.id.clone();
+            proj.options.strip_render_mode = mode;
+            proj.options.analog_feel = false;
+            proj.options.paper_texture = false;
+            proj.options.show_header_metadata = false;
+            for i in 0..count {
+                proj.frames.push(FrameItem {
+                    id: format!("p27-ccw-f-{}", i + 1),
+                    index: i,
+                    frame_number: format!("{}", i + 1),
+                    original_filename: format!("p27_ccw_{:02}.jpg", i + 1),
+                    source_rel_path: None,
+                    source_abs_path: None,
+                    cached_preview_path: None,
+                    cached_source_path: None,
+                    source_missing: false,
+                    is_live_ingested: false,
+                    width: 2800,
+                    height: 1100,
+                    crop: FrameCrop::default(),
+                    marker: FrameMarker::default(),
+                    shot_date: None,
+                    camera: None,
+                    lens: None,
+                });
+            }
+            proj.recompute_stats();
+            proj
+        };
+
+        // Exact vertical strip layout geometry for 4 strips, 7 cols, Web2400, no header, no cut markings
+        let margin_x = 120.0_f32;
+        let content_w = 2400.0 - 240.0;
+        let strips_top = 92.0 + 18.0;
+        let strips_avail_h = 3000.0 - strips_top - 86.0;
+        let frame_h_mm = MM120_FRAME_H / FilmFormat::Format120P27Ccw.frame_aspect_ratio(); // 22.0mm
+        let strip_gap_mm = 6.5_f32;
+        let total_w_mm = 4.0 * MM120_STRIP_H + 3.0 * strip_gap_mm; // 265.5mm
+        let max_h_mm = MM120_SIDE_PAD * 2.0 + 7.0 * frame_h_mm + 6.0 * MM120_FRAME_GAP; // 182.0mm
+        let row6_h_mm = MM120_SIDE_PAD * 2.0 + 6.0 * frame_h_mm + 5.0 * MM120_FRAME_GAP; // 156.2mm
+        let px_per_mm = (content_w / total_w_mm).min(strips_avail_h / max_h_mm);
+        let strip_w = MM120_STRIP_H * px_per_mm;
+        let full_strip_h = max_h_mm * px_per_mm;
+        let row6_strip_h = row6_h_mm * px_per_mm;
+        let strip_gap_px = strip_gap_mm * px_per_mm;
+        let frame_h = frame_h_mm * px_per_mm;
+        let frame_gap = MM120_FRAME_GAP * px_per_mm;
+        let side_pad = MM120_SIDE_PAD * px_per_mm;
+        let total_block_w = 4.0 * strip_w + 3.0 * strip_gap_px;
+        let block_x_start = margin_x + (content_w - total_block_w).max(0.0) * 0.5;
+        let strips_y_start = strips_top + (strips_avail_h - full_strip_h).max(0.0) * 0.5;
+
+        let is_lightbox_bg = |p: PremultipliedColorU8| p.red() > 210 && p.green() > 205 && p.blue() > 195;
+        let is_dark_strip = |p: PremultipliedColorU8| p.red() < 35 && p.green() < 35 && p.blue() < 35;
+
+        // 1. 27-cut Start mode (7+7+7+6): Strip 3 (6 cuts) must be BOTTOM-aligned
+        let mut proj_start =
+            make_ccw_project(27, StripCutAnchor::Start, StripRenderMode::ContactPrint);
+        proj_start.film_stock_id = velvia.id.clone();
+        assert_eq!(proj_start.layout.total_rows_for(27), 4);
+        assert_eq!(proj_start.layout.row_range_for(3, 27), (21, 6));
+        assert!(!proj_start.layout.row_align_right_for(3, 27));
+
+        let pm_start =
+            render_contact_sheet_pixmap(&proj_start, velvia, &ExportResolution::Web2400).unwrap();
+        let strip3_cx = (block_x_start + 3.0 * (strip_w + strip_gap_px) + strip_w * 0.5).round() as u32;
+        let gap_top_y0 = (strips_y_start + 12.0).round() as u32;
+        let gap_top_y1 = (strips_y_start + (full_strip_h - row6_strip_h) - 12.0).round() as u32;
+        let strip3_bot_y0 = (strips_y_start + full_strip_h - 140.0).round() as u32;
+        let strip3_bot_y1 = (strips_y_start + full_strip_h - 20.0).round() as u32;
+
+        for y in gap_top_y0..gap_top_y1 {
+            let p = pm_start.pixel(strip3_cx, y).unwrap();
+            assert!(
+                is_lightbox_bg(p),
+                "Start mode: top empty area above Strip 3 at y={y} must show lightbox background (got {:?})",
+                p
+            );
+        }
+        for y in strip3_bot_y0..strip3_bot_y1 {
+            let p = pm_start.pixel(strip3_cx, y).unwrap();
+            assert!(
+                is_dark_strip(p),
+                "Start mode: bottom area of Strip 3 at y={y} must contain dark film strip (got {:?})",
+                p
+            );
+        }
+
+        // 2. 27-cut End mode (6+7+7+7): Strip 0 (6 cuts) must be TOP-aligned
+        let mut proj_end =
+            make_ccw_project(27, StripCutAnchor::End, StripRenderMode::ContactPrint);
+        proj_end.film_stock_id = velvia.id.clone();
+        assert_eq!(proj_end.layout.row_range_for(0, 27), (0, 6));
+        assert!(proj_end.layout.row_align_right_for(0, 27));
+
+        let pm_end =
+            render_contact_sheet_pixmap(&proj_end, velvia, &ExportResolution::Web2400).unwrap();
+        let strip0_cx = (block_x_start + strip_w * 0.5).round() as u32;
+        let strip0_top_y0 = (strips_y_start + 20.0).round() as u32;
+        let strip0_top_y1 = (strips_y_start + 140.0).round() as u32;
+        let gap_bot_y0 = (strips_y_start + row6_strip_h + 12.0).round() as u32;
+        let gap_bot_y1 = (strips_y_start + full_strip_h - 12.0).round() as u32;
+
+        for y in strip0_top_y0..strip0_top_y1 {
+            let p = pm_end.pixel(strip0_cx, y).unwrap();
+            assert!(
+                is_dark_strip(p),
+                "End mode: top area of Strip 0 at y={y} must contain dark film strip (got {:?})",
+                p
+            );
+        }
+        for y in gap_bot_y0..gap_bot_y1 {
+            let p = pm_end.pixel(strip0_cx, y).unwrap();
+            assert!(
+                is_lightbox_bg(p),
+                "End mode: bottom empty area below Strip 0 at y={y} must show lightbox background (got {:?})",
+                p
+            );
+        }
+
+        // 3. 28-cut full roll across Web2400 & CatalogThumb, FilmBase & ContactPrint, and analog_feel tilted AA check
+        for mode in [StripRenderMode::FilmBase, StripRenderMode::ContactPrint] {
+            let proj28 = make_ccw_project(28, StripCutAnchor::Start, mode);
+            let pm_web =
+                render_contact_sheet_pixmap(&proj28, portra, &ExportResolution::Web2400).unwrap();
+            assert_eq!((pm_web.width(), pm_web.height()), (2400, 3000));
+            let pm_thumb =
+                render_contact_sheet_pixmap(&proj28, portra, &ExportResolution::CatalogThumb)
+                    .unwrap();
+            assert_eq!((pm_thumb.width(), pm_thumb.height()), (600, 750));
+        }
+
+        // Tilted vertical edge analytical AA check on Velvia 5000K lightbox with analog_feel = true
+        let mut tilted_proj =
+            make_ccw_project(28, StripCutAnchor::Start, StripRenderMode::ContactPrint);
+        tilted_proj.film_stock_id = velvia.id.clone();
+        tilted_proj.options.analog_feel = true;
+        let pm_tilted =
+            render_contact_sheet_pixmap(&tilted_proj, velvia, &ExportResolution::Web2400).unwrap();
+
+        let y_scan_start = (strips_y_start + 80.0).round() as u32;
+        let y_scan_end = (strips_y_start + full_strip_h - 80.0).round() as u32;
+        let x_scan_lo = (block_x_start - 30.0).max(0.0).round() as u32;
+        let x_scan_hi = (block_x_start + 30.0).round() as u32;
+        let mut aa_rows = 0usize;
+        let mut transition_xs: Vec<u32> = Vec::new();
+        let mut buckets = [false; 6];
+
+        for y in y_scan_start..y_scan_end {
+            let mut found_dark_x: Option<u32> = None;
+            for x in x_scan_lo..x_scan_hi {
+                let px = pm_tilted.pixel(x, y).unwrap();
+                let luma = (px.red() as u32 * 299 + px.green() as u32 * 587 + px.blue() as u32 * 114) / 1000;
+                if luma < 60 {
+                    found_dark_x = Some(x);
+                    break;
+                }
+            }
+            let dark_x = found_dark_x.unwrap_or_else(|| {
+                panic!("P27 CCW tilted: failed to find Strip 0 left edge at y={y}")
+            });
+            transition_xs.push(dark_x);
+
+            let mut has_aa = false;
+            for x in dark_x.saturating_sub(2)..dark_x {
+                let px = pm_tilted.pixel(x, y).unwrap();
+                let luma = (px.red() as u32 * 299 + px.green() as u32 * 587 + px.blue() as u32 * 114) / 1000;
+                if (60..=190).contains(&luma) {
+                    has_aa = true;
+                    let b = ((luma - 60) * 6 / 131).min(5) as usize;
+                    buckets[b] = true;
+                }
+            }
+            if has_aa {
+                aa_rows += 1;
+            }
+        }
+        let min_x = *transition_xs.iter().min().unwrap();
+        let max_x = *transition_xs.iter().max().unwrap();
+        assert!(
+            max_x - min_x >= 2,
+            "Expected tilted vertical strip left edge to span >= 2px horizontally (min_x={min_x}, max_x={max_x})"
+        );
+        assert!(
+            aa_rows >= 800,
+            "Expected smooth analytical AA along tilted vertical strip left edge (got {aa_rows} rows)"
+        );
+        assert!(
+            buckets.iter().filter(|&&b| b).count() >= 5,
+            "Expected smooth multi-level subpixel AA gradation along vertical tilted edge"
+        );
+
+        // 4. Verify lossless 90° CCW rotated left & right 120 rebates on Strip 0 (Portra 400 ContactPrint)
+        let proj_rebate =
+            make_ccw_project(28, StripCutAnchor::Start, StripRenderMode::ContactPrint);
+        let pm_reb =
+            render_contact_sheet_pixmap(&proj_rebate, portra, &ExportResolution::Web2400).unwrap();
+
+        let count_bright_pixels = |x0: f32, x1: f32, y0: f32, y1: f32| -> usize {
+            let ix0 = (x0.floor().max(0.0) as u32).min(pm_reb.width() - 1);
+            let ix1 = (x1.ceil().max(0.0) as u32).min(pm_reb.width());
+            let iy0 = (y0.floor().max(0.0) as u32).min(pm_reb.height() - 1);
+            let iy1 = (y1.ceil().max(0.0) as u32).min(pm_reb.height());
+            let mut hits = 0usize;
+            for y in iy0..iy1 {
+                for x in ix0..ix1 {
+                    let px = pm_reb.pixel(x, y).unwrap();
+                    let luma = (px.red() as u32 * 299 + px.green() as u32 * 587 + px.blue() as u32 * 114) / 1000;
+                    if luma > 48 {
+                        hits += 1;
+                    }
+                }
+            }
+            hits
+        };
+
+        // Left rebate (x: 0.3..2.5mm of Strip 0): 2-cut span film name + batch # moving bottom-to-top
+        let left_x0 = block_x_start + 0.3 * px_per_mm;
+        let left_x1 = block_x_start + 2.5 * px_per_mm;
+        for pair_col in [0usize, 2, 4] {
+            let span_bot = strips_y_start + full_strip_h - side_pad - pair_col as f32 * (frame_h + frame_gap);
+            let span_top = span_bot - (frame_h * 2.0 + frame_gap);
+            let hits = count_bright_pixels(left_x0, left_x1, span_top, span_bot);
+            assert!(
+                hits >= 25,
+                "Expected rotated left 120 rebate film label + batch # for 2-cut span col={pair_col} (got {hits})"
+            );
+        }
+        // Odd 7th cut (col = 6) near top of Strip 0: batch # in left rebate
+        let col6_top = strips_y_start + side_pad;
+        let col6_bot = col6_top + frame_h;
+        let col6_left_hits = count_bright_pixels(left_x0, left_x1, col6_top, col6_bot);
+        assert!(
+            col6_left_hits >= 6,
+            "Expected rotated left 120 rebate batch # on 7th cut col=6 (got {col6_left_hits})"
+        );
+
+        // Right rebate (x: 59.0..61.3mm of Strip 0): all 7 cuts (▴ 1 .. ▴ 7) centered beside each frame
+        let right_x0 = block_x_start + 59.0 * px_per_mm;
+        let right_x1 = block_x_start + 61.3 * px_per_mm;
+        for col in 0..7usize {
+            let fy = strips_y_start + full_strip_h - side_pad - frame_h - col as f32 * (frame_h + frame_gap);
+            let cy = fy + frame_h * 0.5;
+            let hits = count_bright_pixels(
+                right_x0,
+                right_x1,
+                cy - 4.5 * px_per_mm,
+                cy + 4.5 * px_per_mm,
+            );
+            assert!(
+                hits >= 8,
+                "Expected rotated right 120 rebate '▴ {}' beside col={col} (got {hits})",
+                col + 1
+            );
+        }
+    }
+
+    #[test]
+    fn format_120_p27_ccw_vertical_burn_detection_bleed_and_cut_markings() {
+        use crate::model::FilmFormat;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let w = 560u32;
+        let h = 220u32;
+
+        // 1. Edge burn detection on BurnEdge::Bottom and BurnEdge::Top
+        let bot_burn_start = (h as f32 * 0.55).round() as u32;
+        let bottom_burned: RgbImage = ImageBuffer::from_fn(w, h, |_, y| {
+            if y >= bot_burn_start {
+                Rgb([250, 248, 244])
+            } else {
+                Rgb([28, 32, 38])
+            }
+        });
+        let top_burn_end = (h as f32 * 0.40).round() as u32;
+        let top_burned: RgbImage = ImageBuffer::from_fn(w, h, |_, y| {
+            if y < top_burn_end {
+                Rgb([250, 248, 244])
+            } else {
+                Rgb([28, 32, 38])
+            }
+        });
+        let dark_scene: RgbImage = ImageBuffer::from_fn(w, h, |_, _| Rgb([26, 30, 36]));
+        let all_white: RgbImage = ImageBuffer::from_fn(w, h, |_, _| Rgb([250, 248, 244]));
+
+        let b_ratio = detect_edge_burn_from_rgb_edge(&bottom_burned, BurnEdge::Bottom);
+        assert!(
+            (0.40..=0.50).contains(&b_ratio),
+            "Expected BurnEdge::Bottom ratio in 0.40..=0.50, got {b_ratio}"
+        );
+        assert_eq!(detect_edge_burn_from_rgb_edge(&bottom_burned, BurnEdge::Top), 0.0);
+
+        let t_ratio = detect_edge_burn_from_rgb_edge(&top_burned, BurnEdge::Top);
+        assert!(
+            (0.35..=0.45).contains(&t_ratio),
+            "Expected BurnEdge::Top ratio in 0.35..=0.45, got {t_ratio}"
+        );
+        assert_eq!(detect_edge_burn_from_rgb_edge(&top_burned, BurnEdge::Bottom), 0.0);
+
+        assert_eq!(detect_edge_burn_from_rgb_edge(&dark_scene, BurnEdge::Bottom), 0.0);
+        assert_eq!(detect_edge_burn_from_rgb_edge(&dark_scene, BurnEdge::Top), 0.0);
+        assert_eq!(detect_edge_burn_from_rgb_edge(&all_white, BurnEdge::Bottom), 0.0);
+        assert_eq!(detect_edge_burn_from_rgb_edge(&all_white, BurnEdge::Top), 0.0);
+
+        let bot_path = tmp.path().join("leader_bottom_burn.png");
+        let mid_path = tmp.path().join("mid_dark.png");
+        let top_path = tmp.path().join("tail_top_burn.png");
+        bottom_burned.save(&bot_path).unwrap();
+        dark_scene.save(&mid_path).unwrap();
+        top_burned.save(&top_path).unwrap();
+
+        // Build a 27-cut Format120P27Ccw roll: Cut #1 bottom-burned, Cuts #2..#26 dark, Cut #27 top-burned
+        let mut proj = WsheetProject::default();
+        proj.format = FilmFormat::Format120P27Ccw;
+        proj.layout = FilmFormat::Format120P27Ccw.default_layout();
+        proj.options.analog_feel = false;
+        proj.options.paper_texture = false;
+        proj.options.show_header_metadata = false;
+        proj.options.strip_render_mode = StripRenderMode::ContactPrint;
+        proj.shot_dates = vec!["2026-12-10".into()];
+        proj.cameras = vec!["Horizon 202 / P27".into()];
+        proj.lenses = vec!["28mm".into()];
+
+        for i in 0..27 {
+            let p = if i == 0 {
+                &bot_path
+            } else if i == 26 {
+                &top_path
+            } else {
+                &mid_path
+            };
+            let f = import_disk_frame(p, None, tmp.path(), i).unwrap();
+            proj.frames.push(f);
+        }
+        proj.recompute_stats();
+
+        // Verify roll-level burn bleed auto-detection uses Bottom (leader) and Top (tail)
+        let detected = detect_roll_burn_bleed(&proj);
+        assert!(
+            (0.40..=0.50).contains(&detected.leader_ratio),
+            "Expected P27 CCW roll leader_ratio (bottom edge) in 0.40..=0.50, got {}",
+            detected.leader_ratio
+        );
+        assert!(
+            (0.35..=0.45).contains(&detected.tail_ratio),
+            "Expected P27 CCW roll tail_ratio (top edge) in 0.35..=0.45, got {}",
+            detected.tail_ratio
+        );
+
+        let all = builtin_presets();
+        let portra = all.iter().find(|p| p.id == "kodak-portra-400").unwrap();
+        let velvia = all.iter().find(|p| p.id == "fuji-velvia-50").unwrap();
+
+        // 2. Verify vertical optical burn bleed brightens Strip 0 bottom left rebate (leader)
+        //    and Strip 3 top right rebate (tail) under Auto, while Off keeps them dark.
+        let content_w = 2400.0 - 240.0;
+        let strips_top = 92.0 + 18.0;
+        let strips_avail_h = 3000.0 - strips_top - 86.0;
+        let frame_h_mm = MM120_FRAME_H / FilmFormat::Format120P27Ccw.frame_aspect_ratio();
+        let strip_gap_mm = 6.5_f32;
+        let total_w_mm = 4.0 * MM120_STRIP_H + 3.0 * strip_gap_mm;
+        let max_h_mm = MM120_SIDE_PAD * 2.0 + 7.0 * frame_h_mm + 6.0 * MM120_FRAME_GAP;
+        let row6_h_mm = MM120_SIDE_PAD * 2.0 + 6.0 * frame_h_mm + 5.0 * MM120_FRAME_GAP;
+        let px_per_mm = (content_w / total_w_mm).min(strips_avail_h / max_h_mm);
+        let strip_w = MM120_STRIP_H * px_per_mm;
+        let full_strip_h = max_h_mm * px_per_mm;
+        let row6_strip_h = row6_h_mm * px_per_mm;
+        let strip_gap_px = strip_gap_mm * px_per_mm;
+        let block_x_start = 120.0 + (content_w - (4.0 * strip_w + 3.0 * strip_gap_px)).max(0.0) * 0.5;
+        let strips_y_start = strips_top + (strips_avail_h - full_strip_h).max(0.0) * 0.5;
+
+        let luma_of = |pm: &Pixmap, x: u32, y: u32| -> f32 {
+            let p = pm.pixel(x, y).unwrap();
+            0.299 * p.red() as f32 + 0.587 * p.green() as f32 + 0.114 * p.blue() as f32
+        };
+
+        // Strip 0 bottom left rebate (just above bottom side_pad inside burned bottom 45% of Cut #1)
+        let leader_sample_x = (block_x_start + 1.4 * px_per_mm).round() as u32;
+        let leader_sample_y = (strips_y_start + full_strip_h - 4.0 * px_per_mm).round() as u32;
+
+        // Strip 3 (6-cut bottom-aligned) top right rebate (inside burned top 40% of Cut #27)
+        let strip3_x = block_x_start + 3.0 * (strip_w + strip_gap_px);
+        let strip3_y = strips_y_start + (full_strip_h - row6_strip_h);
+        let tail_sample_x = (strip3_x + (MM120_STRIP_H - 1.4) * px_per_mm).round() as u32;
+        let tail_sample_y = (strip3_y + 4.0 * px_per_mm).round() as u32;
+
+        let mut auto_proj = proj.clone();
+        auto_proj.options.burn_bleed_mode = BurnBleedMode::Auto;
+        let pm_auto =
+            render_contact_sheet_pixmap(&auto_proj, portra, &ExportResolution::Web2400).unwrap();
+
+        let mut off_proj = proj.clone();
+        off_proj.options.burn_bleed_mode = BurnBleedMode::Off;
+        let pm_off =
+            render_contact_sheet_pixmap(&off_proj, portra, &ExportResolution::Web2400).unwrap();
+
+        let leader_auto = luma_of(&pm_auto, leader_sample_x, leader_sample_y);
+        let leader_off = luma_of(&pm_off, leader_sample_x, leader_sample_y);
+        assert!(
+            leader_auto > 180.0 && leader_off < 50.0,
+            "Expected bottom leader burn on Strip 0 left rebate (auto={leader_auto}, off={leader_off})"
+        );
+
+        let tail_auto = luma_of(&pm_auto, tail_sample_x, tail_sample_y);
+        let tail_off = luma_of(&pm_off, tail_sample_x, tail_sample_y);
+        assert!(
+            tail_auto > 180.0 && tail_off < 50.0,
+            "Expected top tail burn on Strip 3 right rebate (auto={tail_auto}, off={tail_off})"
+        );
+
+        // 3. Horizontal cut split markings (col=0 and mid-strip), horizontal left-gutter tick markings
+        //    with rotated -90deg Korean/English labels, grease-pencil Pick/Reject markers, and frame note
+        let mut mark_proj = proj.clone();
+        mark_proj.options.burn_bleed_mode = BurnBleedMode::Auto;
+        mark_proj.options.analog_feel = true;
+        mark_proj.frames[0].marker = FrameMarker {
+            kind: MarkerKind::Pick,
+            color: MarkerColor::Red,
+            seed: 42,
+        };
+        mark_proj.frames[4].marker = FrameMarker {
+            kind: MarkerKind::Reject,
+            color: MarkerColor::Amber,
+            seed: 99,
+        };
+        // Isolated single-cut tick on Cut #3 (Strip 0, col = 2) and Cut #10 (Strip 1, col = 2)
+        mark_proj.frames[2].lens = Some("28mm".into());
+        mark_proj.frames[9].lens = Some("을지로 스냅".into());
+        // From-here date split starting at Cut #12 (Strip 1, col = 4)
+        for f in &mut mark_proj.frames[11..] {
+            f.shot_date = Some("2026-12-14".into());
+        }
+        // Manual red split on Cut #1 (col = 0) and Cut #18 (Strip 2, col = 3)
+        let f0_id = mark_proj.frames[0].id.clone();
+        let f17_id = mark_proj.frames[17].id.clone();
+        mark_proj.split_markers.push(SplitMarker {
+            id: "sm-ccw-first".into(),
+            before_frame_id: f0_id.clone(),
+            label: "롤 시작".into(),
+            color: MarkerColor::Red,
+            seed: 101,
+        });
+        mark_proj.split_markers.push(SplitMarker {
+            id: "sm-ccw-mid".into(),
+            before_frame_id: f17_id,
+            label: "성수동 → 한강".into(),
+            color: MarkerColor::Red,
+            seed: 202,
+        });
+        mark_proj.notes.push(MarkerNote::new(
+            "P27 HORIZON".into(),
+            0.5,
+            0.5,
+            NoteAnchor::Frame { frame_id: f0_id },
+            MarkerColor::White,
+        ));
+        mark_proj.recompute_stats();
+
+        assert!(
+            compute_cut_markings(&mark_proj).len() >= 4,
+            "Expected both Split and Tick markings"
+        );
+
+        for (surface, preset) in [
+            (SheetSurface::Darkroom, portra),
+            (SheetSurface::MattePaper, portra),
+            (SheetSurface::Darkroom, velvia),
+        ] {
+            let mut p = mark_proj.clone();
+            p.options.surface = surface;
+            let pm_web =
+                render_contact_sheet_pixmap(&p, preset, &ExportResolution::Web2400).unwrap();
+            assert_eq!((pm_web.width(), pm_web.height()), (2400, 3000));
+            let pm_thumb =
+                render_contact_sheet_pixmap(&p, preset, &ExportResolution::CatalogThumb).unwrap();
+            assert_eq!((pm_thumb.width(), pm_thumb.height()), (600, 750));
+        }
+
+        // Verify red split wax pixels and amber tick wax pixels are actually rendered onto Darkroom Web2400
+        let pm_marked =
+            render_contact_sheet_pixmap(&mark_proj, portra, &ExportResolution::Web2400).unwrap();
+        let mut red_wax_hits = 0usize;
+        let mut amber_wax_hits = 0usize;
+        for y in 200..2800 {
+            for x in 40..2360 {
+                let px = pm_marked.pixel(x, y).unwrap();
+                if px.red() > 170 && px.green() < 105 && px.blue() < 105 {
+                    red_wax_hits += 1;
+                } else if px.red() > 170 && px.green() > 110 && px.green() < 175 && px.blue() < 90 {
+                    amber_wax_hits += 1;
+                }
+            }
+        }
+        assert!(
+            red_wax_hits > 300,
+            "Expected visible red split & pick wax pixels on vertical strip sheet (got {red_wax_hits})"
+        );
+        assert!(
+            amber_wax_hits > 200,
+            "Expected visible amber tick & split wax pixels on vertical strip sheet (got {amber_wax_hits})"
+        );
     }
 }

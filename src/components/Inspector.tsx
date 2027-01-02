@@ -20,6 +20,7 @@ import {
   getEffectiveFrameMeta,
   getRollMetadataDefaults,
   isImeComposing,
+  isVerticalStripFormat,
   normalizeFrameMetaAgainstDefaults,
   type BarcodeStyle,
   type BurnBleedMode,
@@ -413,6 +414,7 @@ export const Inspector: React.FC<InspectorProps> = ({
 
   const missingCount = project.frames.filter((f) => f.source_missing).length;
   const currentFormatMeta = FORMAT_META[project.format];
+  const isVerticalStrips = isVerticalStripFormat(project.format);
 
   const handleCreateCustom = async () => {
     const trimmedName = customDraft.name.trim() || "Custom Film";
@@ -731,7 +733,9 @@ export const Inspector: React.FC<InspectorProps> = ({
               <div className="field-row">
                 <span className="field-label">
                   <span>STRIP LAYOUT</span>
-                  <span>{project.layout.cols} COLS / STRIP</span>
+                  <span>
+                    {project.layout.cols} {isVerticalStrips ? "CUTS / STRIP" : "COLS / STRIP"}
+                  </span>
                 </span>
                 <div className="button-grid-3">
                   {currentFormatMeta.layouts.map((lay) => (
@@ -811,9 +815,13 @@ export const Inspector: React.FC<InspectorProps> = ({
                 <span className="field-label">
                   <span>STRIP CUT</span>
                   <span>
-                    {(project.layout.cut_anchor ?? "start") === "end"
-                      ? "END · RIGHT"
-                      : "START · LEFT"}
+                    {isVerticalStrips
+                      ? (project.layout.cut_anchor ?? "start") === "end"
+                        ? "END · TOP"
+                        : "START · BOTTOM"
+                      : (project.layout.cut_anchor ?? "start") === "end"
+                        ? "END · RIGHT"
+                        : "START · LEFT"}
                   </span>
                 </span>
                 <div className="inspector-seg-group cols-2" role="group" aria-label="Strip cut anchor">
@@ -838,10 +846,18 @@ export const Inspector: React.FC<InspectorProps> = ({
                     </button>
                   ))}
                 </div>
-                {(project.layout.cut_anchor ?? "start") === "end" && (
+                {isVerticalStrips ? (
                   <div className="cut-anchor-hint">
-                    짧은 앞 스트립을 첫 줄 우측 끝에 정렬
+                    {(project.layout.cut_anchor ?? "start") === "end"
+                      ? "짧은 첫 세로 스트립을 상단 끝에 정렬"
+                      : "짧은 마지막 세로 스트립을 하단 끝에 정렬"}
                   </div>
+                ) : (
+                  (project.layout.cut_anchor ?? "start") === "end" && (
+                    <div className="cut-anchor-hint">
+                      짧은 앞 스트립을 첫 줄 우측 끝에 정렬
+                    </div>
+                  )
                 )}
               </div>
             </div>
@@ -889,8 +905,15 @@ export const Inspector: React.FC<InspectorProps> = ({
                 const leaderPct = Math.round(detectedBurn.leader_ratio * 100);
                 const tailPct = Math.round(detectedBurn.tail_ratio * 100);
                 const hasDetected = leaderPct > 0 || tailPct > 0;
-                const autoBadgeText =
-                  leaderPct > 0 && tailPct > 0
+                const autoBadgeText = isVerticalStrips
+                  ? leaderPct > 0 && tailPct > 0
+                    ? `DETECTED · #1 B ${leaderPct}% · #${project.frames.length} T ${tailPct}%`
+                    : leaderPct > 0
+                      ? `DETECTED · #1 BOTTOM ${leaderPct}%`
+                      : tailPct > 0
+                        ? `DETECTED · #${project.frames.length} TOP ${tailPct}%`
+                        : "NONE"
+                  : leaderPct > 0 && tailPct > 0
                     ? `DETECTED · #1 L ${leaderPct}% · #${project.frames.length} R ${tailPct}%`
                     : leaderPct > 0
                       ? `DETECTED · #1 LEFT ${leaderPct}%`
@@ -951,7 +974,7 @@ export const Inspector: React.FC<InspectorProps> = ({
                       <div className="burn-sliders-panel">
                         <div className="burn-slider-row">
                           <span className="field-label">
-                            <span>LEADER (#1 LEFT)</span>
+                            <span>{isVerticalStrips ? "LEADER (#1 BOTTOM)" : "LEADER (#1 LEFT)"}</span>
                             <span>{manualLeaderPct}%</span>
                           </span>
                           <input
@@ -971,7 +994,7 @@ export const Inspector: React.FC<InspectorProps> = ({
 
                         <div className="burn-slider-row">
                           <span className="field-label">
-                            <span>TAIL (LAST RIGHT)</span>
+                            <span>{isVerticalStrips ? "TAIL (LAST TOP)" : "TAIL (LAST RIGHT)"}</span>
                             <span>{manualTailPct}%</span>
                           </span>
                           <input

@@ -26,6 +26,8 @@ pub enum FilmFormat {
     Format120_6x17,
     #[serde(rename = "120_p27", alias = "p27", alias = "120_22x56")]
     Format120P27,
+    #[serde(rename = "120_p27_ccw", alias = "p27_ccw", alias = "120_56x22")]
+    Format120P27Ccw,
 }
 
 impl FilmFormat {
@@ -35,6 +37,10 @@ impl FilmFormat {
 
     pub fn is_xpan(&self) -> bool {
         matches!(self, FilmFormat::Format135Xpan)
+    }
+
+    pub fn is_vertical_strip(&self) -> bool {
+        matches!(self, FilmFormat::Format120P27Ccw)
     }
 
     /// Physical aspect ratio (width / height) of the exposed camera frame gate.
@@ -49,6 +55,7 @@ impl FilmFormat {
             FilmFormat::Format120_6x12 => 112.0 / 56.0,
             FilmFormat::Format120_6x17 => 168.0 / 56.0,
             FilmFormat::Format120P27 => 22.0 / 56.0,
+            FilmFormat::Format120P27Ccw => 56.0 / 22.0,
         }
     }
 
@@ -111,6 +118,13 @@ impl FilmFormat {
                 cut_anchor: StripCutAnchor::Start,
             },
             FilmFormat::Format120P27 => SheetLayout {
+                preset_id: "7x4".to_string(),
+                cols: 7,
+                rows: 4,
+                target_frame_count: None,
+                cut_anchor: StripCutAnchor::Start,
+            },
+            FilmFormat::Format120P27Ccw => SheetLayout {
                 preset_id: "7x4".to_string(),
                 cols: 7,
                 rows: 4,
@@ -1508,5 +1522,55 @@ mod tests {
         assert!(!end_layout.row_align_right_for(1, 27));
         assert!(!end_layout.row_align_right_for(2, 27));
         assert!(!end_layout.row_align_right_for(3, 27));
+    }
+
+    #[test]
+    fn format_120_p27_ccw_serde_aliases_vertical_flag_and_27_28_cut_layouts() {
+        let json = serde_json::to_string(&FilmFormat::Format120P27Ccw).unwrap();
+        assert_eq!(json, "\"120_p27_ccw\"");
+        assert_eq!(
+            serde_json::from_str::<FilmFormat>("\"120_p27_ccw\"").unwrap(),
+            FilmFormat::Format120P27Ccw
+        );
+        assert_eq!(
+            serde_json::from_str::<FilmFormat>("\"p27_ccw\"").unwrap(),
+            FilmFormat::Format120P27Ccw
+        );
+        assert_eq!(
+            serde_json::from_str::<FilmFormat>("\"120_56x22\"").unwrap(),
+            FilmFormat::Format120P27Ccw
+        );
+
+        assert!(FilmFormat::Format120P27Ccw.is_120());
+        assert!(FilmFormat::Format120P27Ccw.is_vertical_strip());
+        assert!(!FilmFormat::Format120P27.is_vertical_strip());
+        assert!(!FilmFormat::Format135.is_vertical_strip());
+        assert!((FilmFormat::Format120P27Ccw.frame_aspect_ratio() - (56.0 / 22.0)).abs() < 1e-6);
+
+        // 27 cuts Start (7+7+7+6) & End (6+7+7+7 with strip 0 top-aligned via align_right=true)
+        let start_layout = FilmFormat::Format120P27Ccw.default_layout();
+        assert_eq!(start_layout.preset_id, "7x4");
+        assert_eq!(start_layout.cols, 7);
+        assert_eq!(start_layout.rows, 4);
+        assert_eq!(start_layout.total_rows_for(27), 4);
+        assert_eq!(start_layout.row_range_for(0, 27), (0, 7));
+        assert_eq!(start_layout.row_range_for(3, 27), (21, 6));
+        assert!(!start_layout.row_align_right_for(3, 27));
+
+        let mut end_layout = start_layout.clone();
+        end_layout.cut_anchor = StripCutAnchor::End;
+        assert_eq!(end_layout.total_rows_for(27), 4);
+        assert_eq!(end_layout.row_range_for(0, 27), (0, 6));
+        assert_eq!(end_layout.row_range_for(1, 27), (6, 7));
+        assert_eq!(end_layout.row_range_for(3, 27), (20, 7));
+        assert!(end_layout.row_align_right_for(0, 27));
+        assert!(!end_layout.row_align_right_for(1, 27));
+
+        // 28 cuts full roll (7+7+7+7 in both Start & End)
+        assert_eq!(start_layout.total_rows_for(28), 4);
+        assert_eq!(start_layout.row_range_for(3, 28), (21, 7));
+        assert_eq!(end_layout.total_rows_for(28), 4);
+        assert_eq!(end_layout.row_range_for(0, 28), (0, 7));
+        assert!(!end_layout.row_align_right_for(0, 28));
     }
 }

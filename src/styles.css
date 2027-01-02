@@ -644,6 +644,34 @@ select {
   padding-top: 20px;
 }
 
+/* Native vertical film strips (e.g. 120 P27 CCW: 4 strips left-to-right, frames stacked bottom-to-top) */
+.sheet-strips-stack.is-vertical-strips {
+  --vstrip-gap: 16px;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: end;
+  column-gap: var(--vstrip-gap);
+  row-gap: 24px;
+  padding-top: 0;
+}
+
+.sheet-strips-stack.is-vertical-strips.has-split-markings {
+  --vstrip-gap: 26px;
+  column-gap: var(--vstrip-gap);
+  row-gap: 26px;
+  padding-top: 0;
+  padding-left: 16px;
+  padding-right: 10px;
+}
+
+.sheet-strips-stack.is-vertical-strips.is-single-strip {
+  display: flex;
+  flex-direction: row;
+  justify-content: center;
+  align-items: center;
+  gap: 0;
+}
+
 .film-strip-split-layer {
   position: absolute;
   inset: 0;
@@ -698,6 +726,22 @@ select {
   transition: transform 0.15s ease;
 }
 
+.film-strip-outer.vertical-strip {
+  width: 100%;
+  min-width: 0;
+  align-self: end;
+}
+
+.film-strip-outer.vertical-strip.align-top {
+  align-self: start;
+}
+
+.sheet-strips-stack.is-vertical-strips.is-single-strip .film-strip-outer.vertical-strip {
+  width: min(38%, 280px);
+  max-width: 280px;
+  align-self: center;
+}
+
 .film-strip-body {
   position: relative;
   width: 100%;
@@ -722,6 +766,38 @@ select {
   z-index: 3;
 }
 
+/* Native 3-column upright frame layout inside vertical 120 strips */
+.film-strip-vertical-grid {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: row;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.film-strip-v-rebate-spacer {
+  height: 100%;
+  pointer-events: none;
+}
+
+.film-strip-v-frames {
+  position: relative;
+  height: 100%;
+  min-width: 0;
+  pointer-events: none;
+}
+
+.film-strip-v-frames-inner {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: flex;
+  flex-direction: column-reverse;
+  justify-content: space-between;
+  pointer-events: none;
+}
+
 .frame-gate {
   position: absolute;
   top: 0;
@@ -731,6 +807,15 @@ select {
   overflow: visible;
   outline: 1px solid rgba(255, 255, 255, 0.06);
   cursor: pointer;
+}
+
+.frame-gate.vertical-gate {
+  position: relative;
+  top: auto;
+  left: auto;
+  width: 100%;
+  flex: 0 0 auto;
+  pointer-events: auto;
 }
 
 .frame-gate.selected {
